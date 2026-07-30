@@ -1,0 +1,71 @@
+*{
+    --color--border: rgba(101, 101, 101, 0.755);
+}
+
+.atted-tbl{
+    border-radius: 20px;
+  border: 1px solid #9da0a4;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+
+.atted-tbl table{
+    border-collapse: collapse;
+    margin: auto;
+}
+
+.atted-tbl table thead{
+    background-color: rgba(17, 24, 39, 0.700);
+    color: rgb(96, 165, 250);
+    height: 70px;
+    font-weight: medium;
+}
+
+.atted-tbl table thead th{
+    padding: 0 10px;
+    font-size: clamp(10px, 3vw, 16px);
+}
+
+.atted-tbl table tbody td{
+    font-weight: 700;
+    color: white;
+    height: 60px;
+    text-transform: uppercase;
+    border-top:1px solid #9da0a4;
+    text-align: center;
+    font-size: clamp(10px, 3vw, 16px);
+    padding: 5px 10px;
+}
+
+.atted-tbl table tbody td:nth-child(2){
+    text-align: left;
+    word-spacing: 3px;
+}
+
+.cls-time-tbl table thead tr{
+    height: 50px;
+}
+
+.cls-time-tbl table th{
+    padding: 5px 10px;
+    text-transform: uppercase;
+    background-color: rgb(23, 23, 23, 600);
+    border: 1px solid var(--color--border);
+    color: rgb(96, 165, 250);
+    font-size: clamp(10px, 3vw, 16px);
+}
+
+.cls-time-tbl table tbody td{
+    height: 75px;
+    font-size: clamp(10px, 3vw, 16px);
+    font-weight: bold;
+    padding: 5px 10px;
+    text-align: center;
+    text-transform: uppercase;
+    border: 1px solid var(--color--border);
+}
+
+.cls-time-tbl table tbody td:first-child{
+    background-color: rgb(23, 23, 23, 600);
+    color: rgb(96, 165, 250);
+}
