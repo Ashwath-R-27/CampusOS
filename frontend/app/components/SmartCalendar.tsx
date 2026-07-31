@@ -109,7 +109,7 @@ export default function AttendanceCalendar() {
 
   const monthPills = useMemo(() => {
     const arr = [];
-    for (let i = -2; i <= 4; i++) {
+    for (let i = 0; i <= 6; i++) {
       const d = new Date(2026, 6 + i, 1);
       arr.push({ y: d.getFullYear(), m: d.getMonth() });
     }

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import SideBar, { TabType } from "../components/Sidebar";
+import NavBar from "../components/Bottombar";
 import AttendanceView from "../components/views/Attendance";
 import TimetableCalendarView from "../components/views/TimetableCalendar";
 import Course from "../components/views/Courses";
@@ -31,8 +32,9 @@ export default function DashboardPage() {
       <SideBar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       {/* Main content dynamically renders active view */}
-      <main className="flex-1 font-['Outfit'] overflow-y-auto p-6">
+      <main className="pb-25 md:pb-0 flex-1 font-['Outfit'] overflow-y-auto p-6">
         {renderView()}
+        <NavBar activeTab={activeTab} setActiveTab={setActiveTab} />
       </main>
     </div>
   );

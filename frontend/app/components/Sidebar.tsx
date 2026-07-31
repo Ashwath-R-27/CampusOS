@@ -35,14 +35,14 @@ interface SidebarProps {
 
 export default function SideBar({ activeTab, setActiveTab }: SidebarProps) {
   return (
-    <aside className="ml-5 hidden md:flex flex-col my-2 h-[calc(100vh-1rem)] w-1/5 min-w-[300px] font-medium border border-stone-400 bg-neutral-900 rounded-3xl text-white shrink-0 overflow-hidden">
+    <aside className="ml-5 hidden min-[850px]:flex flex-col my-2 h-[calc(100vh-1rem)] w-1/5 min-w-[300px] font-medium border border-stone-400 bg-neutral-900 rounded-3xl text-white shrink-0 overflow-hidden">
       {/* Header Header */}
       <div className="p-5 flex items-center justify-between w-full">
         <h2 className="text-white font-bold">Ecampus</h2>
         <div className="flex items-center gap-3">
           <button
             type="button"
-            className="group flex items-center gap-1 cursor-pointer text-[14px] font-bold hover:text-stone-300 transition-colors"
+            className="group rounded-2xl flex items-center gap-1 cursor-pointer text-[14px] font-bold hover:text-stone-300 transition-colors"
           >
             <RefreshCcw className="h-3.5 w-3.5 transition-transform group-hover:rotate-180 duration-500" />
             Sync
@@ -50,7 +50,7 @@ export default function SideBar({ activeTab, setActiveTab }: SidebarProps) {
           <button
             type="button"
             aria-label="Open menu"
-            className="cursor-pointer group p-1"
+            className="cursor-pointer group p-1 rounded-2xl"
           >
             <Menu className="h-4 w-4 stroke-[1.9] transition-transform group-hover:scale-110" />
           </button>

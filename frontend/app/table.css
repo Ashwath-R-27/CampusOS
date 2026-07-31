@@ -23,7 +23,7 @@
 
 .atted-tbl table thead th{
     padding: 0 10px;
-    font-size: clamp(10px, 3vw, 16px);
+    font-size: clamp(8px, 3vw, 14px);
 }
 
 .atted-tbl table tbody td{
@@ -33,7 +33,7 @@
     text-transform: uppercase;
     border-top:1px solid #9da0a4;
     text-align: center;
-    font-size: clamp(10px, 3vw, 16px);
+    font-size: clamp(8px, 3vw, 14px);
     padding: 5px 10px;
 }
 
@@ -52,12 +52,12 @@
     background-color: rgb(23, 23, 23, 600);
     border: 1px solid var(--color--border);
     color: rgb(96, 165, 250);
-    font-size: clamp(10px, 3vw, 16px);
+    font-size: clamp(10px, 3vw, 14px);
 }
 
 .cls-time-tbl table tbody td{
     height: 75px;
-    font-size: clamp(10px, 3vw, 16px);
+    font-size: clamp(10px, 3vw, 14px);
     font-weight: bold;
     padding: 5px 10px;
     text-align: center;

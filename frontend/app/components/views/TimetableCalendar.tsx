@@ -1,14 +1,19 @@
-import "../../dashboard/table.css"
+import "../../table.css"
 import AttendancsCalendar from "../SmartCalendar";
 
 export default function TimetableCalendarView() {
+
+  const date = new Date()
+  const dayName = date.toLocaleDateString('en-US', { weekday: 'long' });
+  const month = date.toLocaleString('default', { month: 'short' });
+
   return (
     <div className="md:p-6 text-white">
       <h1 className="text-3xl font-bold mb-4">Timetable Calendar</h1>
       <div className="md:p-6 my-5">
         <h2 className="font-bold text-xl">Upcomming Classes...</h2>
         <div className="border border-gray-400/50 bg-neutral-900/60 rounded-3xl my-7 p-4">
-          <div className="font-bold py-3 px-7">Thursday Jul 4 2026</div>
+          <div className="font-bold py-3 px-7">{dayName} {month} {date.getDate()} {date.getFullYear()}</div>
           <div className="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-[15px]">
           <UpcommingClass code="23Z303" name="Data Structures" time="9:20" />
           <UpcommingClass code="23Z315" name="Activity Point Programme" time="10:30" />
