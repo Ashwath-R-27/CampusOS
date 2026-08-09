@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Power,
   Sparkles,
+  CalendarDays,
 } from "lucide-react";
 
 export type TabType =
@@ -25,6 +26,7 @@ export type TabType =
   | "lab-report"
   | "internal-marks"
   | "cgpa"
+  | "events"
   | "info"
   | "settings";
 
@@ -90,8 +92,12 @@ export default function SideBar({ activeTab, setActiveTab }: SidebarProps) {
             <NavItem tabId="cgpa" activeTab={activeTab} onClick={setActiveTab} icon={GraduationCap} label="CGPA and End Semester Marks" />
         </NavSection>
 
-        <NavSection title="TOOL">
+        <NavSection title="TOOLS">
             <NavItem tabId="lab-report" activeTab={activeTab} onClick={setActiveTab} icon={Sparkles} label="Lab Report Generator" />
+        </NavSection>
+
+        <NavSection title="EVENTS">
+            <NavItem tabId="events" activeTab={activeTab} onClick={setActiveTab} icon={CalendarDays} label="Events" />
         </NavSection>
 
         <NavSection title="ACCOUNT">

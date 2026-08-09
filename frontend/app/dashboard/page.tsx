@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import SideBar, { TabType } from "../components/Sidebar";
-import NavBar from "../components/Bottombar";
-import AttendanceView from "../components/views/Attendance";
-import TimetableCalendarView from "../components/views/TimetableCalendar";
-import Course from "../components/views/Courses";
+import SideBar, { TabType } from "@/components/Sidebar";
+import NavBar from "@/components/Bottombar";
+import AttendanceView from "@/components/views/Attendance";
+import TimetableCalendarView from "@/components/views/TimetableCalendar";
+import Course from "@/components/views/Courses";
+import QuestionBank from "@/components/views/QuestionBank";
 
 export default function DashboardPage() {
   const [activeTab, setActiveTab] = useState<TabType>("attendance");
@@ -20,7 +21,7 @@ export default function DashboardPage() {
       case "courses":
         return <Course />;
       case "question-bank":
-        return <div className="p-6 text-white">Question Bank View Component</div>;
+        return <QuestionBank />;
       default:
         return <AttendanceView />;
     }

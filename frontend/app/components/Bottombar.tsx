@@ -131,12 +131,23 @@ function Bottombtns({ tabId, activeTab, onClick, icon: Icon, label }: B_btnProps
       onClick={() => onClick(tabId)}
       className={`py-1 px-4 w-[30%] rounded-3xl border transition-all duration-300 ease-in-out grid place-items-center ${
         isActive
-          ? "font-bold bg-gray-950/95 text-blue-400 border-cyan-600 scale-[1.02]"
+          ? "font-bold bg-gray-950/95 text-cyan-400 border-cyan-500 scale-[1.02] shadow-[0_0_15px_rgba(6,182,212,0.4)]"
           : "text-gray-400 hover:bg-gray-500/20 border-transparent scale-[0.90]"
       }`}
     >
-      <Icon className="h-6 w-6 shrink-0" aria-hidden="true" />
-      <span className="text-[11px]">{label}</span>
+      <Icon
+        className={`h-6 w-6 shrink-0 transition-all duration-300 ${
+          isActive ? "drop-shadow-[0_0_8px_rgba(34,211,238,0.9)] text-cyan-300" : ""
+        }`}
+        aria-hidden="true"
+      />
+      <span
+        className={`text-[11px] transition-all duration-300 ${
+          isActive ? "drop-shadow-[0_0_6px_rgba(34,211,238,0.9)] text-cyan-300" : ""
+        }`}
+      >
+        {label}
+      </span>
     </button>
   );
 }
@@ -159,15 +170,26 @@ function Modulebtns({ tabId, activeTab, parent, onClick, icon: Icon, label }: Mo
       onClick={() => onClick(tabId)}
       className={`py-4 font-bold px-4 rounded-3xl border transition-all duration-300 ease-in-out flex gap-3 items-center ${
         isActive
-          ? "bg-gray-950/95 text-blue-400 border-cyan-600"
+          ? "font-bold bg-gray-950/95 text-cyan-400 border-cyan-500 shadow-[0_0_15px_rgba(6,182,212,0.4)]"
           : (parent==="Study")?"text-yellow-300 bg-amber-200/20 border-yellow-500/50"
           : (parent==="Assessment")?"text-purple-400 bg-violet-500/15 border-indigo-500/50"
           : (parent==="Tools")?"bg-gradient-to-tr from-[#22c55e] via-[#0e7490] to-[#3b82f6] text-white border-transparent"
           :"text-teal-500 bg-green-200/10 border-emerald-600/50"
       }`}
     >
-      <Icon className="h-6 w-6 shrink-0" aria-hidden="true" />
-      <span className="text-[12px]">{label}</span>
+      <Icon
+        className={`h-6 w-6 shrink-0 transition-all duration-300 ${
+          isActive ? "drop-shadow-[0_0_8px_rgba(34,211,238,0.9)] text-cyan-300" : ""
+        }`}
+        aria-hidden="true"
+      />
+      <span
+        className={`text-[11px] transition-all duration-300 ${
+          isActive ? "drop-shadow-[0_0_6px_rgba(34,211,238,0.9)] text-cyan-300" : ""
+        }`}
+      >
+        {label}
+      </span>
     </button>
   );
 }

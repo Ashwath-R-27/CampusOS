@@ -14,6 +14,72 @@ import {
 } from "lucide-react";
 
 // ---------------------------------------------------------------------------
+// TYPES
+// ---------------------------------------------------------------------------
+type Status = "present" | "exempt" | "absent";
+type MarkColor = "emerald" | "amber" | "rose";
+
+interface Exam {
+  date: string;
+  subject: string;
+  title: string;
+}
+
+interface Holiday {
+  date: string;
+  name: string;
+}
+
+interface Assignment {
+  id: string;
+  date: string;
+  subject: string;
+  content: string;
+}
+
+interface AssignmentForm {
+  date: string;
+  subject: string;
+  content: string;
+}
+
+interface AttendanceRecord {
+  date: string;
+  subject: string;
+  period: number;
+  status: Status;
+  markedAt: string;
+}
+
+interface Session {
+  subject: string;
+  period: number;
+}
+
+interface StatusMeta {
+  label: string;
+  bg: string;
+  text: string;
+  border: string;
+}
+
+interface CellSummary {
+  label: string;
+  meta: StatusMeta | null;
+}
+
+interface DayInfo {
+  dow: number;
+  isWeekend: boolean;
+  manualHoliday: Holiday | undefined;
+  isHoliday: boolean;
+  sessions: Session[];
+  exams: Exam[];
+  dueAssignments: Assignment[];
+  locked: boolean;
+}
+
+// ---------------------------------------------------------------------------
 // CONFIG — edit these to match your real data. In production these three
 // blocks (timetable, exams, holidays) would come from your backend/admin
 // panel. Only Assignments get an in-app add form; Exams and Holidays are
@@ -23,23 +89,23 @@ import {
 // Weekly timetable: subjects run on weekday 1=Mon ... 5=Fri, IN ORDER OF PERIOD.
 // The same subject can appear more than once in a day (two periods) — the
 // calendar automatically numbers repeats as Period 1, Period 2, etc.
-const TIMETABLE = {
+const TIMETABLE: Record<number, string[]> = {
   1: ["Data Structures", "Data Structures", "Discrete Mathematics", "Physics Lab"],
   2: ["Algorithms", "Applied Physics", "Electronics"],
   3: ["Data Structures", "Engineering Mathematics", "Communication Skills"],
-  4: ["Algorithms", "Algorithms","Applied Physics", "Electronics Lab"],
+  4: ["Algorithms", "Algorithms", "Applied Physics", "Electronics Lab"],
   5: ["Engineering Mathematics", "Data Structures", "Department Seminar"],
 };
 
 // Exams — manually uploaded/edited here (no in-app form).
-const EXAMS = [
+const EXAMS: Exam[] = [
   { date: "2026-07-09", subject: "Applied Physics", title: "Unit Test 1" },
   { date: "2026-08-05", subject: "Data Structures", title: "Unit Test 2" },
 ];
 
 // Holidays — manually uploaded/edited here (no in-app form). Weekends are
 // added automatically, so only list special-occasion holidays.
-const HOLIDAYS = [
+const HOLIDAYS: Holiday[] = [
   { date: "2026-08-15", name: "Independence Day" },
   { date: "2026-08-29", name: "Vinayagar Chaturthi" },
 ];
@@ -52,7 +118,7 @@ const ATTENDANCE_UNLOCK_AFTER = "2026-07-19";
 const EXAM_COLOR = { dot: "#fb923c", bg: "bg-orange-500/15", text: "text-orange-300" };
 const ASSIGNMENT_COLOR = { dot: "#a78bfa", bg: "bg-violet-500/15", text: "text-violet-300" };
 
-const STATUS_META = {
+const STATUS_META: Record<Status, StatusMeta> = {
   present: { label: "Present", bg: "bg-emerald-500/15", text: "text-emerald-300", border: "border-emerald-500/40" },
   exempt: { label: "Exemption", bg: "bg-amber-500/15", text: "text-amber-300", border: "border-amber-500/40" },
   absent: { label: "Absent", bg: "bg-rose-500/15", text: "text-rose-300", border: "border-rose-500/40" },
@@ -64,14 +130,18 @@ const MONTH_NAMES = [
 ];
 const WEEKDAY_HEADERS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
 
-function pad(n) { return String(n).padStart(2, "0"); }
-function dateKey(y, m, d) { return `${y}-${pad(m + 1)}-${pad(d)}`; }
+function pad(n: number): string {
+  return String(n).padStart(2, "0");
+}
+function dateKey(y: number, m: number, d: number): string {
+  return `${y}-${pad(m + 1)}-${pad(d)}`;
+}
 
-function buildMonthGrid(year, month) {
+function buildMonthGrid(year: number, month: number): (number | null)[] {
   const firstDow = new Date(year, month, 1).getDay(); // 0 Sun..6 Sat
   const leading = (firstDow + 6) % 7; // Monday-start offset
   const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const cells = [];
+  const cells: (number | null)[] = [];
   for (let i = 0; i < leading; i++) cells.push(null);
   for (let d = 1; d <= daysInMonth; d++) cells.push(d);
   while (cells.length % 7 !== 0) cells.push(null);
@@ -81,9 +151,9 @@ function buildMonthGrid(year, month) {
 // Turns a day's flat subject list into numbered sessions, so two periods of
 // the same subject on the same day become independently-markable entries:
 // [{subject:"Data Structures", period:1}, {subject:"Data Structures", period:2}, ...]
-function buildSessions(dow) {
+function buildSessions(dow: number): Session[] {
   const list = TIMETABLE[dow] || [];
-  const counts = {};
+  const counts: Record<string, number> = {};
   return list.map((subject) => {
     counts[subject] = (counts[subject] || 0) + 1;
     return { subject, period: counts[subject] };
@@ -94,23 +164,23 @@ const today = new Date();
 const TODAY_KEY = dateKey(today.getFullYear(), today.getMonth(), today.getDate());
 
 export default function AttendanceCalendar() {
-  const [year, setYear] = useState(2026);
-  const [month, setMonth] = useState(6); // 0-indexed, 6 = July
-  const [selectedKey, setSelectedKey] = useState(null);
+  const [year, setYear] = useState<number>(today.getFullYear());
+  const [month, setMonth] = useState<number>(today.getMonth()); // defaults to the current month
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   // Every attendance click is stored as its own record — this is the data you'd
-  // send to a backend for reporting. { date, subject, period, status, markedAt }
-  const [records, setRecords] = useState([]);
-  const [assignments, setAssignments] = useState([
+  // send to a backend for reporting.
+  const [records, setRecords] = useState<AttendanceRecord[]>([]);
+  const [assignments, setAssignments] = useState<Assignment[]>([
     { id: "a1", date: "2026-07-15", subject: "Data Structures", content: "Linked List Lab Report" },
     { id: "a2", date: "2026-07-23", subject: "Applied Physics", content: "Unit 2 Problem Set" },
   ]);
-  const [showAssignmentPanel, setShowAssignmentPanel] = useState(false);
-  const [form, setForm] = useState({ date: "", subject: "", content: "" });
+  const [showAssignmentPanel, setShowAssignmentPanel] = useState<boolean>(false);
+  const [form, setForm] = useState<AssignmentForm>({ date: "", subject: "", content: "" });
 
   const monthPills = useMemo(() => {
-    const arr = [];
-    for (let i = 0; i <= 6; i++) {
-      const d = new Date(2026, 6 + i, 1);
+    const arr: { y: number; m: number }[] = [];
+    for (let i = -1; i <= 5; i++) {
+      const d = new Date(today.getFullYear(), today.getMonth() + i, 1);
       arr.push({ y: d.getFullYear(), m: d.getMonth() });
     }
     return arr;
@@ -119,29 +189,29 @@ export default function AttendanceCalendar() {
   const grid = useMemo(() => buildMonthGrid(year, month), [year, month]);
 
   const holidayMap = useMemo(() => {
-    const map = {};
+    const map: Record<string, Holiday> = {};
     HOLIDAYS.forEach((h) => { map[h.date] = h; });
     return map;
   }, []);
   const examsByDate = useMemo(() => {
-    const map = {};
+    const map: Record<string, Exam[]> = {};
     EXAMS.forEach((e) => { (map[e.date] ||= []).push(e); });
     return map;
   }, []);
   const assignmentsByDate = useMemo(() => {
-    const map = {};
+    const map: Record<string, Assignment[]> = {};
     assignments.forEach((a) => { (map[a.date] ||= []).push(a); });
     return map;
   }, [assignments]);
 
   // Quick lookup: "date|subject|period" -> status
   const recordMap = useMemo(() => {
-    const map = {};
+    const map: Record<string, Status> = {};
     records.forEach((r) => { map[`${r.date}|${r.subject}|${r.period}`] = r.status; });
     return map;
   }, [records]);
 
-  function dayInfo(key) {
+  function dayInfo(key: string): DayInfo {
     const [y, m, d] = key.split("-").map(Number);
     const dow = new Date(y, m - 1, d).getDay();
     const isWeekend = dow === 0 || dow === 6;
@@ -170,7 +240,7 @@ export default function AttendanceCalendar() {
     return { present, absent, exempt, pct };
   }, [records, year, month]);
 
-  function setMark(date, subject, period, status) {
+  function setMark(date: string, subject: string, period: number, status: Status) {
     setRecords((prev) => {
       const idx = prev.findIndex((r) => r.date === date && r.subject === subject && r.period === period);
       if (idx >= 0) {
@@ -190,13 +260,13 @@ export default function AttendanceCalendar() {
   // Sum of "present" periods for one subject on one date — this is what
   // returns 1 if only one of two same-subject periods was attended, and 2 if
   // both were.
-  function subjectPresentCount(date, subject, sessions) {
+  function subjectPresentCount(date: string, subject: string, sessions: Session[]): number {
     return sessions
       .filter((s) => s.subject === subject)
       .reduce((acc, s) => acc + (recordMap[`${date}|${s.subject}|${s.period}`] === "present" ? 1 : 0), 0);
   }
 
-  function cellSummary(dk, sessions, locked) {
+  function cellSummary(dk: string, sessions: Session[], locked: boolean): CellSummary | null {
     if (sessions.length === 0) return null;
     if (locked) return { label: "Class", meta: null };
     let present = 0, absent = 0, exempt = 0, unmarked = 0;
@@ -214,11 +284,11 @@ export default function AttendanceCalendar() {
     return { label: "Present", meta: STATUS_META.present };
   }
 
-  const selected = selectedKey ? dayInfo(selectedKey) : null;
+  const selected: DayInfo | null = selectedKey ? dayInfo(selectedKey) : null;
   const selectedGroups = useMemo(() => {
-    if (!selected) return [];
-    const order = [];
-    const bySubject = {};
+    if (!selected) return [] as { subject: string; periods: number[] }[];
+    const order: string[] = [];
+    const bySubject: Record<string, number[]> = {};
     selected.sessions.forEach((s) => {
       if (!bySubject[s.subject]) { bySubject[s.subject] = []; order.push(s.subject); }
       bySubject[s.subject].push(s.period);
@@ -450,7 +520,7 @@ export default function AttendanceCalendar() {
       </div>
 
       {/* Day detail modal */}
-      {selected && (
+      {selected && selectedKey && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={() => setSelectedKey(null)}>
           <div
             className="bg-neutral-950 border border-neutral-800 sm:rounded-2xl rounded-t-2xl w-full max-w-md max-h-[88vh] overflow-y-auto"
@@ -629,7 +699,7 @@ export default function AttendanceCalendar() {
   );
 }
 
-function LegendDot({ color, label }) {
+function LegendDot({ color, label }: { color: string; label: string }) {
   return (
     <span className="flex items-center gap-1.5">
       <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />
@@ -638,8 +708,16 @@ function LegendDot({ color, label }) {
   );
 }
 
-function MarkButton({ active, onClick, icon, color, label }) {
-  const colorMap = {
+interface MarkButtonProps {
+  active: boolean;
+  onClick: () => void;
+  icon: React.ReactNode;
+  color: MarkColor;
+  label: string;
+}
+
+function MarkButton({ active, onClick, icon, color, label }: MarkButtonProps) {
+  const colorMap: Record<MarkColor, string> = {
     emerald: active ? "bg-emerald-500/20 border-emerald-500 text-emerald-300" : "border-neutral-700 text-neutral-500 hover:border-emerald-500/50 hover:text-emerald-400",
     amber: active ? "bg-amber-500/20 border-amber-500 text-amber-300" : "border-neutral-700 text-neutral-500 hover:border-amber-500/50 hover:text-amber-400",
     rose: active ? "bg-rose-500/20 border-rose-500 text-rose-300" : "border-neutral-700 text-neutral-500 hover:border-rose-500/50 hover:text-rose-400",

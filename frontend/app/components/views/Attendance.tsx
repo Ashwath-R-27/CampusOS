@@ -1,6 +1,6 @@
 // components/views/AttendanceView.tsx
 "use client";
-import "../../table.css"
+import "@/table.css"
 export default function AttendanceView() {
   return (
     <div className="md:p-6 text-white flex flex-col">

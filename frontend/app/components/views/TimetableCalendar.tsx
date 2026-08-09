@@ -1,5 +1,5 @@
-import "../../table.css"
-import AttendancsCalendar from "../SmartCalendar";
+import "@/table.css"
+import AttendancsCalendar from "@/components/SmartCalendar";
 
 export default function TimetableCalendarView() {
 
