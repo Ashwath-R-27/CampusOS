@@ -1,5 +1,6 @@
 import "@/table.css"
 import AttendancsCalendar from "@/components/SmartCalendar";
+import SpotlightCard from "@/components/reactbits/SpotlightCard";
 
 export default function TimetableCalendarView() {
 
@@ -12,7 +13,7 @@ export default function TimetableCalendarView() {
       <h1 className="text-3xl font-bold mb-4">Timetable Calendar</h1>
       <div className="md:p-6 my-5">
         <h2 className="font-bold text-xl">Upcomming Classes...</h2>
-        <div className="border border-gray-400/50 bg-neutral-900/60 rounded-3xl my-7 p-4">
+        <div className="border border-slate-800/50 bg-slate-900/30 rounded-3xl my-7 p-4">
           <div className="font-bold py-3 px-7">{dayName} {month} {date.getDate()} {date.getFullYear()}</div>
           <div className="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-[15px]">
           <UpcommingClass code="23Z303" name="Data Structures" time="9:20" />
@@ -51,11 +52,13 @@ interface Upprops{
 
 function UpcommingClass({ code, name, time }:Upprops){
   return(
-    <div className="border border-gray-400/50 bg-gradient-to-bl from-[#0f172a] via-[#1e1a78] to-[#0f172a] flex flex-col rounded-3xl items-center justify-center p-4">
+    <SpotlightCard className="custom-spotlight-card hover:translate-y-[-5px] hover:scale-105 border border-gray-400/50 bg-transparent transition-transform duration-300" spotlightColor="rgba(30, 235, 235, 0.59)">
+    <div className="flex flex-col rounded-3xl items-center justify-center">
         <h2 className="font-bold text-2xl md:text-3xl text-blue-400">{code}</h2>
         <p className="font-medium text-gray-200 text-[13px] md:text-[17px] py-2 text-center">{name}</p>
         <h3 className="font-bold text-xl md:text-xl text-green-400">{time}</h3>
     </div>
+    </SpotlightCard>
   );
 }
 
