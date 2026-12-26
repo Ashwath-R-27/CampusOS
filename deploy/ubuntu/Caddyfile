@@ -1,0 +1,39 @@
+# CampusOS Caddy Reverse Proxy Configuration (Ubuntu VPS)
+# Install at: /etc/caddy/Caddyfile
+# Replace `campusos.example.com` with your real domain pointing to this Ubuntu server.
+
+{
+	# Optional: uncomment and set your email for Let's Encrypt expiry notifications
+	# email ops@example.com
+}
+
+campusos.example.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		-Server
+	}
+
+	# FastAPI backend + unbuffered SSE sync stream
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Next.js frontend
+	handle {
+		reverse_proxy 127.0.0.1:3000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}

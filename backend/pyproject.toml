@@ -1,0 +1,41 @@
+[project]
+name = "ecampus-backend"
+version = "1.0.0"
+description = "Read-only PSG Tech CampusOS FastAPI backend, async portal client, HTML parsers, and PostgreSQL storage"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "certifi>=2024.8.30",
+    "requests>=2.32.3",
+    "beautifulsoup4>=4.12.3",
+    "lxml>=5.3.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "cryptography>=44.0.0",
+    "python-dotenv>=1.0.1",
+    "argon2-cffi>=23.1.0",
+    "Pillow>=11.0.0",
+    "python-multipart>=0.0.12",
+    "holidays>=0.65",
+    "sqlalchemy>=2.0.36",
+    "psycopg[binary]>=3.2.0",
+    "alembic>=1.14.0",
+    "sentry-sdk>=2.19.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.portal" = ["certs/*.pem"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

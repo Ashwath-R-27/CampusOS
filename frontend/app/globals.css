@@ -1,25 +1,123 @@
-/* 1. Import Google Font (Must be placed before @import "tailwindcss") */
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@100..900&display=swap');
-
-/* 2. Import Tailwind */
 @import "tailwindcss";
 
-/* 3. Register the custom font in the Tailwind theme */
 @theme {
-  --font-outfit: 'Outfit', sans-serif;
+  --font-sans: var(--font-body), "Onest", system-ui, sans-serif;
+  --font-heading: var(--font-heading), "Bricolage Grotesque", system-ui, sans-serif;
+  --font-mono: var(--font-mono), "Martian Mono", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --ec-bg: #090A10;
+  --ec-surface: #131520;
+  --ec-surface-elevated: #1A1D2D;
+  --ec-border: #2A2E42;
+  --ec-primary: #6E8BFF;
+  --ec-primary-rgb: 110, 139, 255;
+  --ec-accent: #2DD4BF;
+  --ec-accent-rgb: 45, 212, 191;
+  --ec-text: #F4F5FA;
+  --ec-muted: #9CA3B8;
+  --ec-present: #34D399;
+  --ec-exemption: #FBBF24;
+  --ec-absent: #FB7185;
+
+  /* Unified type scale: 12, 14, 16, 20, 28, 36px */
+  --ec-scale: 1;
+  --ec-fs-12: calc(12px * var(--ec-scale));
+  --ec-fs-14: max(14px, calc(14px * var(--ec-scale)));
+  --ec-fs-16: calc(16px * var(--ec-scale));
+  --ec-fs-20: calc(20px * var(--ec-scale));
+  --ec-fs-28: calc(28px * var(--ec-scale));
+  --ec-fs-36: calc(36px * var(--ec-scale));
+}
+
+html[data-font-size="compact"] {
+  --ec-scale: 0.94;
+}
+
+html[data-font-size="standard"] {
+  --ec-scale: 1;
+}
+
+html[data-font-size="large"] {
+  --ec-scale: 1.08;
+}
+
+html,
+body {
+  background-color: var(--ec-bg);
+  color: var(--ec-text);
+  font-family: var(--font-body), "Onest", system-ui, sans-serif;
+  font-size: var(--ec-fs-16);
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-heading {
+  font-family: var(--font-heading), "Bricolage Grotesque", system-ui, sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.font-mono,
+.font-num {
+  font-family: var(--font-mono), "Martian Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Type scale utility helpers */
+.ec-text-12 { font-size: var(--ec-fs-12); line-height: 1.45; }
+.ec-text-14 { font-size: var(--ec-fs-14); line-height: 1.5; }
+.ec-text-16 { font-size: var(--ec-fs-16); line-height: 1.55; }
+.ec-text-20 { font-size: var(--ec-fs-20); line-height: 1.35; }
+.ec-text-28 { font-size: var(--ec-fs-28); line-height: 1.2; }
+.ec-text-36 { font-size: var(--ec-fs-36); line-height: 1.12; }
+
+/* Keyboard accessibility focus ring */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--ec-primary);
+  outline-offset: 2px;
+}
+
+/* Subtle interactive surface & table row hover polish (touch & mouse safe) */
+.ec-card {
+  background-color: var(--ec-surface);
+  border: 1px solid var(--ec-border);
+  transition: border-color 220ms ease, transform 220ms ease, box-shadow 220ms ease;
+}
+
+@media (hover: hover) {
+  .ec-card-hover:hover {
+    border-color: rgba(var(--ec-primary-rgb), 0.52);
+    transform: translateY(-2px);
+    box-shadow: 0 18px 40px -24px rgba(var(--ec-primary-rgb), 0.55);
+  }
+}
+
+.ec-card-hover:active {
+  transform: scale(0.99);
+}
+
+.ec-row-hover {
+  transition: background-color 160ms ease;
+}
+
+.ec-row-hover:hover {
+  background-color: rgba(var(--ec-primary-rgb), 0.08);
 }
 
 /* Custom Scrollbar Utility */
 @layer utilities {
-  /* Firefox */
   .custom-scrollbar {
     scrollbar-width: thin;
-    scrollbar-color: #3b82f6 transparent; /* [thumb color] [track color] */
+    scrollbar-color: var(--ec-border) transparent;
   }
 
-  /* Chrome, Safari, Edge */
   .custom-scrollbar::-webkit-scrollbar {
     width: 6px;
+    height: 6px;
   }
 
   .custom-scrollbar::-webkit-scrollbar-track {
@@ -27,11 +125,125 @@
   }
 
   .custom-scrollbar::-webkit-scrollbar-thumb {
-    background-color: #3b82f6; /* Blue thumb */
+    background-color: var(--ec-border);
     border-radius: 9999px;
   }
 
   .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background-color: #60a5fa; /* Lighter blue on hover */
+    background-color: var(--ec-primary);
   }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}
+
+/* Sidebar gradient edge glow */
+@keyframes ec-edge-flow {
+  0%, 100% {
+    background-position: 0% 0%;
+  }
+  50% {
+    background-position: 0% 100%;
+  }
+}
+
+.ec-sidebar-edge {
+  background: linear-gradient(
+    180deg,
+    var(--ec-primary),
+    var(--ec-accent),
+    var(--ec-primary)
+  );
+  background-size: 100% 220%;
+  animation: ec-edge-flow 8s ease-in-out infinite;
+}
+
+/* Festival micro-animations (preserved from Phase 1) */
+@keyframes ec-flicker {
+  0%, 100% { opacity: 0.85; transform: scale(1) translateY(0); }
+  50% { opacity: 1; transform: scale(1.08) translateY(-1px); }
+}
+
+@keyframes ec-sparkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+@keyframes ec-snowfall {
+  0% { transform: translateY(-6px) translateX(0); opacity: 0; }
+  20% { opacity: 0.9; }
+  80% { opacity: 0.85; }
+  100% { transform: translateY(18px) translateX(4px); opacity: 0; }
+}
+
+@keyframes ec-confetti {
+  0% { transform: translateY(-6px) rotate(0deg); opacity: 0; }
+  20% { opacity: 0.95; }
+  100% { transform: translateY(16px) rotate(140deg); opacity: 0; }
+}
+
+@keyframes ec-steam {
+  0% { transform: translateY(4px) scaleX(0.95); opacity: 0; }
+  40% { opacity: 0.75; }
+  100% { transform: translateY(-8px) scaleX(1.08); opacity: 0; }
+}
+
+@keyframes ec-splash {
+  0%, 100% { transform: scale(1); opacity: 0.5; }
+  50% { transform: scale(1.12); opacity: 0.72; }
+}
+
+@keyframes ec-wave {
+  0%, 100% { transform: translateX(0) skewX(0deg); }
+  50% { transform: translateX(1.5px) skewX(-2deg); }
+}
+
+@keyframes ec-sway {
+  0%, 100% { transform: rotate(-2deg); }
+  50% { transform: rotate(2deg); }
+}
+
+.festival-flicker { animation: ec-flicker 2.2s ease-in-out infinite; }
+.festival-sparkle { animation: ec-sparkle 2.8s ease-in-out infinite; }
+.festival-snow { animation: ec-snowfall 4.5s linear infinite; }
+.festival-confetti { animation: ec-confetti 3.6s ease-in-out infinite; }
+.festival-steam { animation: ec-steam 3.2s ease-out infinite; }
+.festival-splash { animation: ec-splash 4.2s ease-in-out infinite; }
+.festival-wave { animation: ec-wave 3.4s ease-in-out infinite; }
+.festival-sway { animation: ec-sway 4s ease-in-out infinite; }
+
+/* Respect both OS prefers-reduced-motion AND user Settings animation level */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+html[data-animation="off"] *,
+html[data-animation="off"] *::before,
+html[data-animation="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+html[data-animation="reduced"] .ec-sidebar-edge,
+html[data-animation="reduced"] .festival-flicker,
+html[data-animation="reduced"] .festival-sparkle,
+html[data-animation="reduced"] .festival-snow,
+html[data-animation="reduced"] .festival-confetti,
+html[data-animation="reduced"] .festival-steam,
+html[data-animation="reduced"] .festival-splash,
+html[data-animation="reduced"] .festival-wave,
+html[data-animation="reduced"] .festival-sway {
+  animation: none !important;
 }

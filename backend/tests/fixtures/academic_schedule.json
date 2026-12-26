@@ -1,0 +1,33 @@
+[
+  {
+    "year": 2026,
+    "holidays": [
+      {"date": "2026-08-14T18:30:00.000Z", "name": "Independence Day"},
+      {"date": "2026-11-07T18:30:00.000Z", "name": "Deepavali"},
+      {"date": "2026-12-24T18:30:00.000Z", "name": "Christmas"},
+      {"date": "2026-12-31T18:30:00.000Z", "name": "New year"},
+      {"date": "2027-01-14T18:30:00.000Z", "name": "Pongal"},
+      {"date": "2027-03-09T18:30:00.000Z", "name": "Ramzon"}
+    ],
+    "planner": [
+      {
+        "id": 33,
+        "name": "Second Year BE/BTech (Reg & SW) and I year MCA",
+        "startDate": "2026-08-02T18:30:00.000Z",
+        "lastDate": "2026-11-29T18:30:00.000Z",
+        "totalWorkingDays": 79,
+        "calendarYear": 2026,
+        "isPublished": true
+      },
+      {
+        "id": 41,
+        "name": "Second Year BE / BTech(Regular & SW)",
+        "startDate": "2027-01-03T18:30:00.000Z",
+        "lastDate": "2027-05-06T18:30:00.000Z",
+        "totalWorkingDays": 82,
+        "calendarYear": 2026,
+        "isPublished": true
+      }
+    ]
+  }
+]

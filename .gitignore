@@ -1,0 +1,183 @@
+# =============================================================================
+# CampusOS / ecampus .gitignore
+# Monorepo: Next.js (frontend/), FastAPI + Alembic + PostgreSQL (backend/),
+# deployment templates (deploy/ubuntu/), and backup scripts (scripts/).
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Secrets, environment files, private keys & certificates
+# -----------------------------------------------------------------------------
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.der
+*.csr
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+# Keep the bundled official public Sectigo R46 intermediate CA certificate
+# required by backend/app/portal/client.py for strict TLS verification.
+!backend/app/portal/certs/sectigo_r46_cross_signed.pem
+
+# -----------------------------------------------------------------------------
+# Next.js / Frontend (frontend/)
+# Lock files (e.g. frontend/pnpm-lock.yaml) are intentionally NOT ignored.
+# -----------------------------------------------------------------------------
+node_modules/
+frontend/node_modules/
+.next/
+frontend/.next/
+out/
+frontend/out/
+coverage/
+frontend/coverage/
+.vercel/
+frontend/.vercel/
+*.tsbuildinfo
+frontend/next-env.d.ts
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+logs/
+frontend/logs/
+backend/logs/
+
+# -----------------------------------------------------------------------------
+# Python / FastAPI Backend (backend/)
+# Alembic migrations (backend/alembic/) are intentionally NOT ignored.
+# -----------------------------------------------------------------------------
+venv/
+.venv/
+backend/venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+backend/.pytest_cache/
+build/
+dist/
+backend/build/
+backend/dist/
+*.egg-info/
+.eggs/
+htmlcov/
+.coverage
+.coverage.*
+
+# -----------------------------------------------------------------------------
+# Private data (databases, dumps/backups, exports, uploads, photos, portal
+# captures, and cookie files)
+# -----------------------------------------------------------------------------
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Database dumps & encrypted/plain backups
+*.sql
+!backend/alembic/**/*.sql
+*.sql.gz
+*.sql.bz2
+*.sql.xz
+*.sql.enc
+*.dump
+*.pgdump
+*.bak
+*.backup
+*.tar.gz.enc
+*.tar.gz.enc.sha256
+campusos-backup-*
+backups/
+backend/backups/
+db_backups/
+
+# Data exports & private scratch folders
+exports/
+backend/exports/
+data_exports/
+Confidential/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.ndjson
+
+# Uploads & runtime backend data (event posters, etc.)
+backend/data/
+backend/data/posters/
+uploads/
+backend/uploads/
+
+# Downloaded student photos (keep static UI assets in frontend/app/images & public)
+photos/
+student_photos/
+student-photos/
+backend/photos/
+backend/student_photos/
+WfAttStudPhoto*
+*student_photo*
+*student-photo*
+
+# Saved portal pages & HTTP captures
+# Keep sanitized/invented HTML test fixtures in backend/tests/fixtures/.
+backend/raw_captures/
+raw_captures/
+captures/
+saved_pages/
+portal_pages/
+portal_dumps/
+debug_html/
+*.html
+*.htm
+*.mhtml
+*.har
+!backend/tests/fixtures/*.html
+
+# Cookie files & jars
+cookies/
+cookies.txt
+cookies.json
+*cookie*.txt
+*cookie*.json
+*.cookie
+*.cookies
+cookiejar*
+
+# -----------------------------------------------------------------------------
+# Editor & OS files
+# -----------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

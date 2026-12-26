@@ -1,14 +1,9 @@
-import React from 'react';
-import SideBar from '../components/Sidebar';
+import React from "react";
 
 export default function DashboardLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  return (
-    <>
-    {children}
-    </>
-  );
+  return <>{children}</>;
 }
