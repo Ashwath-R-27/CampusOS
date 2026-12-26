@@ -329,5 +329,31 @@ portal_runtime_state_table = Table(
     Column("updated_at", Text, nullable=False),
 )
 
+sync_runs_table = Table(
+    "sync_runs",
+    metadata,
+    Column("run_id", Text, primary_key=True),
+    Column(
+        "roll_number",
+        Text,
+        ForeignKey("students.roll_number", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("mode", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("worker_id", Text, nullable=False),
+    Column("target_steps_json", Text, nullable=False),
+    Column("steps_json", Text, nullable=False),
+    Column("failed_steps_json", Text, nullable=False),
+    Column("error_code", Text, nullable=True),
+    Column("error_message", Text, nullable=True),
+    Column("pruned_simulations_count", Integer, nullable=False, server_default="0"),
+    Column("started_at", Text, nullable=False),
+    Column("heartbeat_at", Float, nullable=False),
+    Column("finished_at", Text, nullable=True),
+)
+Index("idx_sync_runs_roll_started", sync_runs_table.c.roll_number, sync_runs_table.c.started_at)
+Index("idx_sync_runs_status_hb", sync_runs_table.c.status, sync_runs_table.c.heartbeat_at)
+
 # Re-export Boolean to keep ruff/linters happy if extended
 _UNUSED = Boolean

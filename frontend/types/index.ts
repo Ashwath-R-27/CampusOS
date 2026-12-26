@@ -22,6 +22,8 @@ export interface ServicePayload<T> {
 
 // --- Auth & Sync ---
 
+export type SyncOutcome = "success" | "partly_synced" | "failed";
+
 export interface AuthSession {
   authenticated: boolean;
   isDemo?: boolean;
@@ -41,6 +43,9 @@ export interface AuthSession {
   lastSyncStatus?: "ok" | "partial" | "portal_unavailable" | "portal_throttled" | "session_expired" | null;
   lastSyncError?: string | null;
   lastSyncAttemptedAt?: string | null;
+  syncOutcome?: SyncOutcome | null;
+  activeSyncRunId?: string | null;
+  failedSyncSteps?: string[];
   hasSyncedData: boolean;
   rememberMe: boolean;
   hasStoredCredential: boolean;
@@ -76,6 +81,11 @@ export interface SyncStepInfo {
   state: SyncStepState;
   status?: DataStatus | null;
   message?: string | null;
+  errorType?: string | null;
+  lastSyncedAt?: string | null;
+  preservedCached?: boolean;
+  elapsedMs?: number;
+  rowsParsed?: number;
   departmentCode?: string | null;
   departmentName?: string | null;
 }
@@ -109,11 +119,41 @@ export interface SyncContentResponse {
 }
 
 export interface SyncCompletePayload {
-  lastSyncedAt: string;
+  runId?: string | null;
+  mode?: string;
+  syncOutcome: SyncOutcome;
+  lastSyncedAt: string | null;
+  completedCount: number;
+  totalCount: number;
+  failedSteps: string[];
+  reauthRequired?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  retryAfter?: number | null;
+  prunedSimulationsCount: number;
+  datasets?: SyncStepInfo[];
+  replayed?: boolean;
+}
+
+export interface SyncStatusResponse {
+  isRunning: boolean;
+  runId: string | null;
+  mode: string;
+  overallStatus: SyncOutcome | "running" | "idle";
+  startedAt: string | null;
+  finishedAt: string | null;
+  lastSyncedAt: string | null;
+  lastSyncStatus: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  reauthRequired: boolean;
+  portalThrottledForSeconds: number;
+  portalThrottleReason: string | null;
   completedCount: number;
   totalCount: number;
   failedSteps: string[];
   prunedSimulationsCount: number;
+  datasets: SyncStepInfo[];
 }
 
 // --- Profile & Your Info ---

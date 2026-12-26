@@ -17,6 +17,7 @@ TEST_POSTGRES_URL = os.environ.get(
 )
 
 _TRUNCATE_TABLES = (
+    "sync_runs",
     "portal_runtime_state",
     "student_sync_locks",
     "auth_rate_limit_failures",

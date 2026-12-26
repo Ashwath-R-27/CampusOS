@@ -47,7 +47,12 @@ from app.parsers.attendance import (
 )
 from app.parsers.ca_timetable import parse_ca_test_timetable
 from app.parsers.calendar_meta import build_calendar_metadata, parse_academic_schedule
-from app.parsers.common import detect_active_captcha, make_result
+from app.parsers.common import (
+    detect_active_captcha,
+    detect_broken_html,
+    detect_stale_aspnet_error,
+    make_result,
+)
 from app.parsers.courses import (
     merge_courses,
     parse_course_selection_current,
@@ -272,20 +277,114 @@ _THROTTLE_TEXT_RE = re.compile(
 )
 
 
+_RETRYABLE_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+_SYNC_RETRYABLE_EXCEPTIONS = (
+    requests.Timeout,
+    requests.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
+_ASYNC_RETRYABLE_EXCEPTIONS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
+_SESSION_EXPIRED_TEXT_RE = re.compile(
+    r"(?:session\s+(?:has\s+)?expired|your\s+session\s+(?:has\s+)?timed\s*out|please\s+log\s*in\s+again|login\s+session\s+expired|unauthorized\s+access)",
+    re.IGNORECASE,
+)
+
+
+def _compute_retry_delay(attempt: int, base_delay: float) -> float:
+    """Strictly increasing backoff per retry attempt (attempt 0, 1, 2 -> base, 2*base, 4*base + tiny jitter)."""
+    base = max(0.01, float(base_delay))
+    raw = base * (2**attempt)
+    jitter = random.uniform(0.0, max(0.005, base * 0.15))
+    return min(raw + jitter, 8.0)
+
+
+def _extract_form_hidden_inputs(form: Any, fallback_soup: BeautifulSoup | None = None) -> dict[str, str]:
+    """Extracts all <input type='hidden'> fields from the login form (falling back to soup)."""
+    fields: dict[str, str] = {}
+    root = form if form is not None else fallback_soup
+    if root is None:
+        return fields
+    hidden_inputs = root.find_all("input", {"type": re.compile(r"^hidden$", re.I)})
+    if not hidden_inputs and fallback_soup is not None and root is not fallback_soup:
+        hidden_inputs = fallback_soup.find_all("input", {"type": re.compile(r"^hidden$", re.I)})
+    for hidden in hidden_inputs:
+        name = (hidden.get("name") or "").strip()
+        if name:
+            fields[name] = hidden.get("value", "") or ""
+    return fields
+
+
+def _assert_roll_matches(parsed_roll: str | None, expected_roll: str, *, page: str) -> None:
+    """Rejects cross-student responses if the portal ever renders a different student's roll number."""
+    got = (parsed_roll or "").strip().upper()
+    want = (expected_roll or "").strip().upper()
+    if not got or not want:
+        return
+    if got != want:
+        portal_logger.error(
+            "portal_identity_mismatch page=%s",
+            sanitize_portal_url_for_log(page),
+        )
+        raise PortalIdentityMismatchError(
+            "Portal returned data belonging to a different student session."
+        )
+
+
+def _looks_like_changed_portal_html(
+    html: str,
+    *,
+    portal: Literal["sz1", "sz2"],
+    expected_markers: tuple[str, ...],
+) -> bool:
+    """
+    Distinguishes genuinely empty/unpublished portal pages (which keep the portal chrome/shell)
+    from broken or completely changed HTML pages returned with HTTP 200.
+    Only triggers on full HTML documents with substantial body content and zero portal markers.
+    """
+    if not html:
+        return True
+    low = html.lower()
+    if any(m in low for m in expected_markers):
+        return False
+    portal_chrome = (
+        ("/studzone/", "student-info", "breadcrumb", "no-data", "not published", "yet to be")
+        if portal == "sz1"
+        else ("title1_", "studzone2", "student zone", "on process", "not published", "yet to be", "aspnet", "__viewstate", "form1")
+    )
+    if any(m in low for m in portal_chrome):
+        return False
+    # Compact test fragments (e.g. "<html></html>") with no real body text are treated as empty
+    soup = BeautifulSoup(html, "lxml")
+    body_text = " ".join(soup.get_text(" ", strip=True).split())
+    return len(body_text) >= 12
+
+
 class PortalError(Exception):
     """Base error for portal operations."""
+
+    error_type: str = "portal_error"
 
 
 class InvalidCredentialsError(PortalError):
     """Raised on rejected roll number / password. Caller must NOT auto-retry."""
 
+    error_type: str = "invalid_credentials"
+
 
 class CaptchaRequiredError(PortalError):
     """Raised immediately if an active CAPTCHA appears on either portal."""
 
+    error_type: str = "captcha_required"
+
 
 class PortalThrottledError(PortalError):
     """Raised when the college portal signals HTTP 429, Retry-After, or lockout/throttling."""
+
+    error_type: str = "throttled"
 
     def __init__(
         self,
@@ -302,17 +401,46 @@ class PortalThrottledError(PortalError):
 class PortalSessionExpiredError(PortalError):
     """Raised when a previously authenticated portal cookie jar is redirected to login."""
 
+    error_type: str = "session_expired"
+
+    def __init__(self, message: str, *, portal: Literal["sz1", "sz2", "both"] = "both") -> None:
+        super().__init__(message)
+        self.portal = portal
+
 
 class PortalUnavailableError(PortalError):
     """Raised on network / TLS / upstream HTTP outages."""
+
+    error_type: str = "connection_error"
+
+    def __init__(self, message: str, *, error_type: str | None = None) -> None:
+        super().__init__(message)
+        if error_type:
+            self.error_type = error_type
 
 
 class PortalTimeoutError(PortalUnavailableError):
     """Raised when the college portal responds too slowly or times out."""
 
+    error_type: str = "timeout"
+
+
+class StaleAspNetFieldsError(PortalUnavailableError):
+    """Raised when ASP.NET ViewState/EventValidation/AntiForgery tokens fail validation."""
+
+    error_type: str = "stale_aspnet_fields"
+
 
 class PortalChangedError(PortalError):
     """Raised when the college portal's login URL or expected page fields have changed."""
+
+    error_type: str = "changed_html"
+
+
+class PortalIdentityMismatchError(PortalError):
+    """Raised when a portal response contains a different student's roll number."""
+
+    error_type: str = "identity_mismatch"
 
 
 def build_portal_config(settings: Any) -> "PortalConfig":
@@ -324,6 +452,10 @@ def build_portal_config(settings: Any) -> "PortalConfig":
         verify_tls=bool(settings.portal_verify_tls),
         timeout_seconds=max(3, int(settings.portal_timeout_seconds)),
         delay_seconds=max(0.0, int(settings.portal_request_delay_ms) / 1000.0),
+        max_retries=max(0, min(5, int(getattr(settings, "portal_max_retries", 3)))),
+        retry_base_delay_seconds=max(
+            0.01, float(getattr(settings, "portal_retry_base_delay_seconds", 0.3))
+        ),
     )
 
 
@@ -335,6 +467,8 @@ class PortalConfig:
     verify_tls: bool = True
     timeout_seconds: int = 20
     delay_seconds: float = 0.25
+    max_retries: int = 3
+    retry_base_delay_seconds: float = 0.3
 
     def urls(self) -> dict[str, str]:
         return build_portal_urls(self.sz1_base, self.sz2_base, self.schedule_url)
@@ -469,36 +603,69 @@ class PortalSessions:
         self,
         fn,
         *,
-        max_retries: int = 2,
+        portal: Literal["sz1", "sz2"] = "sz1",
+        target_url: str = "",
+        method: str = "GET",
+        max_retries: int | None = None,
     ) -> requests.Response:
         """
-        Executes a read-only portal request with bounded jittered exponential backoff
-        ONLY on transient network errors or 502/504. Never retries 429, 401, 403, or 404.
+        Executes a read-only portal request with strictly increasing backoff (up to 3 retries)
+        ONLY on timeouts, connection errors, and temporary server errors (500/502/503 without
+        Retry-After/504). Never retries 429, 401, 403, 404, or wrong passwords.
         """
+        retries_limit = self.config.max_retries if max_retries is None else max(0, int(max_retries))
+        base_delay = self.config.retry_base_delay_seconds
         last_exc: Exception | None = None
-        for attempt in range(max_retries + 1):
+        for attempt in range(retries_limit + 1):
+            t0 = time.monotonic()
             try:
                 resp = fn()
-            except (requests.Timeout, requests.ConnectionError) as exc:
+            except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                _log_portal_exchange(
+                    f"studzone{'1' if portal == 'sz1' else '2'}",
+                    f"attempt_{attempt}",
+                    method=method,
+                    target_url=target_url,
+                    elapsed_ms=elapsed_ms,
+                    exc=exc,
+                )
                 last_exc = exc
-                if attempt >= max_retries:
+                if attempt >= retries_limit:
                     raise
-                backoff = (0.4 * (2**attempt)) + random.uniform(0.05, 0.25)
-                time.sleep(min(backoff, 3.0))
+                time.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
 
-            _check_throttle_response(resp)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            _log_portal_exchange(
+                f"studzone{'1' if portal == 'sz1' else '2'}",
+                f"attempt_{attempt}",
+                method=method,
+                target_url=target_url,
+                elapsed_ms=elapsed_ms,
+                resp=resp,
+            )
+            _check_throttle_response(resp, context=f"studzone{'1' if portal == 'sz1' else '2'}")
             status_code = int(getattr(resp, "status_code", 0) or 0)
-            if status_code in (502, 504) and attempt < max_retries:
-                backoff = (0.4 * (2**attempt)) + random.uniform(0.05, 0.25)
-                time.sleep(min(backoff, 3.0))
+            if status_code in (401, 403):
+                raise PortalSessionExpiredError(
+                    f"Studzone{'1' if portal == 'sz1' else '2'} session expired (HTTP {status_code}).",
+                    portal=portal,
+                )
+            if status_code in _RETRYABLE_HTTP_STATUSES and attempt < retries_limit:
+                time.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
             return resp
         assert last_exc is not None
         raise last_exc
 
     def get_sz1(self, url: str, *, headers: dict[str, str] | None = None) -> requests.Response:
-        resp = self._request_with_readonly_backoff(lambda: self.get_sz1_raw(url, headers=headers))
+        resp = self._request_with_readonly_backoff(
+            lambda: self.get_sz1_raw(url, headers=headers),
+            portal="sz1",
+            target_url=url,
+            method="GET",
+        )
         resp.raise_for_status()
         return resp
 
@@ -517,10 +684,20 @@ class PortalSessions:
             self._sz1_last_req = time.monotonic()
             return resp
 
-    def post_sz1_readonly(self, url: str, data: dict[str, str]) -> requests.Response:
-        """Used ONLY for read-only courseplan PDF report viewing."""
-        resp = self.post_sz1_readonly_raw(url, data=data)
-        _check_throttle_response(resp)
+    def post_sz1_readonly(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> requests.Response:
+        """Used ONLY for read-only report/AJAX viewing with transient retry protection."""
+        resp = self._request_with_readonly_backoff(
+            lambda: self.post_sz1_readonly_raw(url, data=data, headers=headers),
+            portal="sz1",
+            target_url=url,
+            method="POST",
+        )
         resp.raise_for_status()
         return resp
 
@@ -549,7 +726,12 @@ class PortalSessions:
             return resp
 
     def get_sz2(self, url: str, *, headers: dict[str, str] | None = None) -> requests.Response:
-        resp = self._request_with_readonly_backoff(lambda: self.get_sz2_raw(url, headers=headers))
+        resp = self._request_with_readonly_backoff(
+            lambda: self.get_sz2_raw(url, headers=headers),
+            portal="sz2",
+            target_url=url,
+            method="GET",
+        )
         resp.raise_for_status()
         return resp
 
@@ -679,14 +861,38 @@ def _is_sz1_login_html(html_text: str, final_url: str = "", sz1_base: str = STUD
             return True
     if "captcha" in low and detect_active_captcha(html_text):
         return True
+    if _SESSION_EXPIRED_TEXT_RE.search(html_text[:8192]) and not any(
+        m in low for m in ("student-info", "profile-card", "<table")
+    ):
+        return True
     return False
 
 
-def _is_sz2_login_html(html_text: str) -> bool:
+def _is_sz2_login_html(
+    html_text: str,
+    final_url: str = "",
+    sz2_base: str = STUDZONE2_BASE,
+) -> bool:
+    base = sz2_base.rstrip("/").lower()
+    if final_url:
+        norm_url = final_url.split("?", 1)[0].rstrip("/").lower()
+        if norm_url in (
+            base,
+            f"{base}/default.aspx",
+            f"{base}/login.aspx",
+            f"{base}/frmlogin.aspx",
+        ) or norm_url.endswith("/login.aspx"):
+            return True
     if not html_text:
         return False
     low = html_text.lower()
-    return "txtpwdcheck" in low and "txtusercheck" in low
+    if "txtpwdcheck" in low and "txtusercheck" in low:
+        return True
+    if _SESSION_EXPIRED_TEXT_RE.search(html_text[:8192]) and not any(
+        m in low for m in ("id=\"pdgcourse\"", "id=\"dgresult\"", "id=\"itstud\"", "id=\"prettydatagrid3\"")
+    ):
+        return True
+    return False
 
 
 def is_valid_pdf_response(
@@ -733,6 +939,90 @@ def _read_response_sample(resp: requests.Response, max_bytes: int = 65536) -> by
 # ---------------------------------------------------------------------------
 
 
+def _sync_get_login_page(
+    session: requests.Session,
+    portal_name: str,
+    url: str,
+    *,
+    cfg: PortalConfig,
+    timeout_seconds: int,
+) -> requests.Response:
+    """Fetches a login page with no-cache headers and up to 3 transient retries (never retries 429/404)."""
+    max_retries = cfg.max_retries
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        r1: requests.Response | None = None
+        try:
+            r1 = session.get(
+                url,
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+                verify=cfg.verify_tls,
+                timeout=timeout_seconds,
+            )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=elapsed_ms,
+                resp=r1,
+            )
+            _check_throttle_response(r1, context=portal_name)
+            status_code = int(getattr(r1, "status_code", 200) or 200)
+            if status_code in (404, 410):
+                raise PortalChangedError(
+                    f"PSG Tech {portal_name.title()}'s login page URL appears to have changed."
+                )
+            if status_code in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            r1.raise_for_status()
+            return r1
+        except (PortalThrottledError, PortalChangedError):
+            raise
+        except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=r1,
+                exc=exc,
+            )
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            if isinstance(exc, requests.Timeout):
+                raise PortalTimeoutError(
+                    f"PSG Tech {portal_name.title()} timed out while loading the login page. Please try again in a moment."
+                ) from exc
+            raise PortalUnavailableError(
+                f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly."
+            ) from exc
+        except requests.RequestException as exc:
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=r1,
+                exc=exc,
+            )
+            raise PortalUnavailableError(
+                f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly.",
+                error_type="server_error" if r1 is not None and int(getattr(r1, "status_code", 0) or 0) >= 500 else "connection_error",
+            ) from exc
+    assert last_exc is not None
+    raise PortalUnavailableError(
+        f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly."
+    ) from last_exc
+
+
 def login_studzone1(
     roll_number: str,
     password: str,
@@ -741,136 +1031,161 @@ def login_studzone1(
     *,
     portal_config: PortalConfig | None = None,
 ) -> requests.Session:
-    """Single-attempt login to studzone1. NEVER auto-retries wrong passwords."""
+    """Single-credential-attempt login to studzone1. NEVER retries wrong passwords, CAPTCHAs, or 429s."""
     cfg = portal_config or PortalConfig(timeout_seconds=timeout_seconds, delay_seconds=delay_seconds)
     urls = cfg.urls()
     session = requests.Session()
     _attach_portal_tls_adapter(session, cfg.verify_tls)
     session.headers.update(DEFAULT_HEADERS)
-    t0 = time.monotonic()
-    r1: requests.Response | None = None
-    try:
-        r1 = session.get(urls["sz1_login"], verify=cfg.verify_tls, timeout=timeout_seconds)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        _log_portal_exchange(
-            "studzone1", "login_get", method="GET", target_url=urls["sz1_login"], elapsed_ms=elapsed_ms, resp=r1
+
+    stale_retried = False
+    max_transient_retries = cfg.max_retries
+    for attempt in range(max_transient_retries + 1):
+        r1 = _sync_get_login_page(
+            session, "studzone1", urls["sz1_login"], cfg=cfg, timeout_seconds=timeout_seconds
         )
-        _check_throttle_response(r1, context="studzone1")
-        if getattr(r1, "status_code", 200) in (404, 410):
-            raise PortalChangedError(
-                "PSG Tech Studzone's login page URL appears to have changed."
+
+        captcha = detect_active_captcha(r1.text)
+        if captcha:
+            raise CaptchaRequiredError(
+                "A CAPTCHA challenge appeared on studzone. Automatic login cannot proceed."
             )
-        r1.raise_for_status()
-    except (PortalThrottledError, PortalChangedError):
-        raise
-    except requests.Timeout as exc:
-        _log_portal_exchange(
-            "studzone1", "login_get", method="GET", target_url=urls["sz1_login"], elapsed_ms=(time.monotonic() - t0) * 1000.0, resp=r1, exc=exc
-        )
-        raise PortalTimeoutError(
-            "PSG Tech Studzone timed out while loading the login page. Please try again in a moment."
-        ) from exc
-    except requests.RequestException as exc:
-        _log_portal_exchange(
-            "studzone1", "login_get", method="GET", target_url=urls["sz1_login"], elapsed_ms=(time.monotonic() - t0) * 1000.0, resp=r1, exc=exc
-        )
-        raise PortalUnavailableError(
-            "PSG Tech Studzone appears to be down or unreachable right now. Please try again shortly."
-        ) from exc
 
-    captcha = detect_active_captcha(r1.text)
-    if captcha:
-        raise CaptchaRequiredError(
-            "A CAPTCHA challenge appeared on studzone. Automatic login cannot proceed."
-        )
+        soup = BeautifulSoup(r1.text, "lxml")
+        form = soup.find("form")
+        roll_el = soup.find("input", {"name": "rollno"})
+        pwd_el = soup.find("input", {"name": "password"})
+        if not (form and roll_el and pwd_el):
+            missing = [
+                name
+                for name, el in (("form", form), ("rollno", roll_el), ("password", pwd_el))
+                if el is None
+            ]
+            portal_logger.warning(
+                "portal_form_changed portal=studzone1 url=%s missing_fields=%s",
+                sanitize_portal_url_for_log(getattr(r1, "url", urls["sz1_login"])),
+                missing,
+            )
+            raise PortalChangedError(
+                "PSG Tech Studzone's login page fields appear to have changed, so CampusOS could not sign in automatically."
+            )
 
-    soup = BeautifulSoup(r1.text, "lxml")
-    form = soup.find("form")
-    roll_el = soup.find("input", {"name": "rollno"})
-    pwd_el = soup.find("input", {"name": "password"})
-    if not (form and roll_el and pwd_el):
-        missing = [
-            name
-            for name, el in (("form", form), ("rollno", roll_el), ("password", pwd_el))
-            if el is None
-        ]
-        portal_logger.warning(
-            "portal_form_changed portal=studzone1 url=%s missing_fields=%s",
-            sanitize_portal_url_for_log(getattr(r1, "url", urls["sz1_login"])),
-            missing,
-        )
-        raise PortalChangedError(
-            "PSG Tech Studzone's login page fields appear to have changed, so CampusOS could not sign in automatically."
-        )
-    token_el = soup.find("input", {"name": "__RequestVerificationToken"})
-    action = urljoin(r1.url, form.get("action") or "")
-
-    if delay_seconds > 0:
-        time.sleep(delay_seconds)
-    t1 = time.monotonic()
-    r2: requests.Response | None = None
-    try:
-        r2 = session.post(
-            action,
-            data={
+        payload = _extract_form_hidden_inputs(form, soup)
+        token_el = soup.find("input", {"name": "__RequestVerificationToken"})
+        if token_el is not None:
+            payload.setdefault("__RequestVerificationToken", token_el.get("value", "") or "")
+        else:
+            payload.setdefault("__RequestVerificationToken", "")
+        payload.update(
+            {
                 "rollno": roll_number.strip().upper(),
                 "password": password,
                 "chkterms": "on",
-                "__RequestVerificationToken": token_el.get("value", "") if token_el else "",
-            },
-            verify=cfg.verify_tls,
-            timeout=timeout_seconds,
-            allow_redirects=True,
+            }
         )
-        elapsed_ms = (time.monotonic() - t1) * 1000.0
-        _log_portal_exchange(
-            "studzone1", "login_post", method="POST", target_url=action, elapsed_ms=elapsed_ms, resp=r2
-        )
-        _check_throttle_response(r2, context="studzone1 login")
-        if getattr(r2, "status_code", 200) in (404, 410):
-            raise PortalChangedError(
-                "PSG Tech Studzone's login endpoint appears to have changed."
+        action = urljoin(r1.url, form.get("action") or "")
+
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
+        t1 = time.monotonic()
+        r2: requests.Response | None = None
+        try:
+            r2 = session.post(
+                action,
+                data=payload,
+                verify=cfg.verify_tls,
+                timeout=timeout_seconds,
+                allow_redirects=True,
             )
-        r2.raise_for_status()
-    except (PortalThrottledError, PortalChangedError):
-        raise
-    except requests.Timeout as exc:
-        _log_portal_exchange(
-            "studzone1", "login_post", method="POST", target_url=action, elapsed_ms=(time.monotonic() - t1) * 1000.0, resp=r2, exc=exc
-        )
-        raise PortalTimeoutError(
-            "PSG Tech Studzone timed out while verifying your sign-in. Please try again in a moment."
-        ) from exc
-    except requests.RequestException as exc:
-        _log_portal_exchange(
-            "studzone1", "login_post", method="POST", target_url=action, elapsed_ms=(time.monotonic() - t1) * 1000.0, resp=r2, exc=exc
-        )
-        raise PortalUnavailableError(
-            "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
-        ) from exc
+            elapsed_ms = (time.monotonic() - t1) * 1000.0
+            _log_portal_exchange(
+                "studzone1", "login_post", method="POST", target_url=action, elapsed_ms=elapsed_ms, resp=r2
+            )
+            _check_throttle_response(r2, context="studzone1 login")
+            status_code = int(getattr(r2, "status_code", 200) or 200)
+            if status_code in (404, 410):
+                raise PortalChangedError(
+                    "PSG Tech Studzone's login endpoint appears to have changed."
+                )
+            if detect_stale_aspnet_error(r2.text):
+                if not stale_retried:
+                    stale_retried = True
+                    continue
+                raise StaleAspNetFieldsError(
+                    "PSG Tech Studzone rejected the login form token. Please try signing in again."
+                )
+            if status_code in _RETRYABLE_HTTP_STATUSES:
+                if attempt < max_transient_retries:
+                    time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly.",
+                    error_type="server_error",
+                )
+            r2.raise_for_status()
+        except (PortalThrottledError, PortalChangedError, StaleAspNetFieldsError, PortalUnavailableError):
+            raise
+        except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _log_portal_exchange(
+                "studzone1",
+                "login_post",
+                method="POST",
+                target_url=action,
+                elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                resp=r2,
+                exc=exc,
+            )
+            if attempt < max_transient_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            if isinstance(exc, requests.Timeout):
+                raise PortalTimeoutError(
+                    "PSG Tech Studzone timed out while verifying your sign-in. Please try again in a moment."
+                ) from exc
+            raise PortalUnavailableError(
+                "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
+            ) from exc
+        except requests.RequestException as exc:
+            _log_portal_exchange(
+                "studzone1",
+                "login_post",
+                method="POST",
+                target_url=action,
+                elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                resp=r2,
+                exc=exc,
+            )
+            raise PortalUnavailableError(
+                "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
+            ) from exc
 
-    captcha2 = detect_active_captcha(r2.text)
-    if captcha2:
-        raise CaptchaRequiredError("A CAPTCHA challenge appeared after submitting studzone login.")
+        captcha2 = detect_active_captcha(r2.text)
+        if captcha2:
+            raise CaptchaRequiredError("A CAPTCHA challenge appeared after submitting studzone login.")
 
-    soup2 = BeautifulSoup(r2.text, "lxml")
-    still_on_login = bool(
-        soup2.find("input", {"name": "password"}) and soup2.find("input", {"name": "rollno"})
+        soup2 = BeautifulSoup(r2.text, "lxml")
+        still_on_login = bool(
+            soup2.find("input", {"name": "password"}) and soup2.find("input", {"name": "rollno"})
+        )
+        if still_on_login:
+            err_msg = "Incorrect roll number or password."
+            m = re.search(r'"message"\s*:\s*"([^"]{1,160})"', r2.text)
+            if m:
+                err_msg = m.group(1)
+            if _THROTTLE_TEXT_RE.search(err_msg) or _THROTTLE_TEXT_RE.search(r2.text[:4096]):
+                raise PortalThrottledError(
+                    "The college portal temporarily restricted login for this account. Please wait before trying again.",
+                    retry_after=300,
+                    scope="student",
+                )
+            # NEVER retry wrong passwords!
+            raise InvalidCredentialsError(err_msg)
+
+        return session
+
+    raise PortalUnavailableError(
+        "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
     )
-    if still_on_login:
-        err_msg = "Incorrect roll number or password."
-        m = re.search(r'"message"\s*:\s*"([^"]{1,160})"', r2.text)
-        if m:
-            err_msg = m.group(1)
-        if _THROTTLE_TEXT_RE.search(err_msg) or _THROTTLE_TEXT_RE.search(r2.text[:4096]):
-            raise PortalThrottledError(
-                "The college portal temporarily restricted login for this account. Please wait before trying again.",
-                retry_after=300,
-                scope="student",
-            )
-        raise InvalidCredentialsError(err_msg)
-
-    return session
 
 
 def login_studzone2(
@@ -881,138 +1196,151 @@ def login_studzone2(
     *,
     portal_config: PortalConfig | None = None,
 ) -> requests.Session:
-    """Single-attempt login to studzone2. NEVER auto-retries wrong passwords."""
+    """Single-credential-attempt login to studzone2. NEVER retries wrong passwords, CAPTCHAs, or 429s."""
     cfg = portal_config or PortalConfig(timeout_seconds=timeout_seconds, delay_seconds=delay_seconds)
     urls = cfg.urls()
     session = requests.Session()
     _attach_portal_tls_adapter(session, cfg.verify_tls)
     session.headers.update(DEFAULT_HEADERS)
-    t0 = time.monotonic()
-    r1: requests.Response | None = None
-    try:
-        r1 = session.get(urls["sz2_login"], verify=cfg.verify_tls, timeout=timeout_seconds)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        _log_portal_exchange(
-            "studzone2", "login_get", method="GET", target_url=urls["sz2_login"], elapsed_ms=elapsed_ms, resp=r1
+
+    stale_retried = False
+    max_transient_retries = cfg.max_retries
+    for attempt in range(max_transient_retries + 1):
+        r1 = _sync_get_login_page(
+            session, "studzone2", urls["sz2_login"], cfg=cfg, timeout_seconds=timeout_seconds
         )
-        _check_throttle_response(r1, context="studzone2")
-        if getattr(r1, "status_code", 200) in (404, 410):
-            raise PortalChangedError(
-                "PSG Tech Studzone2's login page URL appears to have changed."
+
+        captcha = detect_active_captcha(r1.text)
+        if captcha:
+            raise CaptchaRequiredError(
+                "A CAPTCHA challenge appeared on studzone2. Automatic login cannot proceed."
             )
-        r1.raise_for_status()
-    except (PortalThrottledError, PortalChangedError):
-        raise
-    except requests.Timeout as exc:
-        _log_portal_exchange(
-            "studzone2", "login_get", method="GET", target_url=urls["sz2_login"], elapsed_ms=(time.monotonic() - t0) * 1000.0, resp=r1, exc=exc
-        )
-        raise PortalTimeoutError(
-            "PSG Tech Studzone2 timed out while loading the login page. Please try again in a moment."
-        ) from exc
-    except requests.RequestException as exc:
-        _log_portal_exchange(
-            "studzone2", "login_get", method="GET", target_url=urls["sz2_login"], elapsed_ms=(time.monotonic() - t0) * 1000.0, resp=r1, exc=exc
-        )
-        raise PortalUnavailableError(
-            "PSG Tech Studzone2 appears to be down or unreachable right now. Please try again shortly."
-        ) from exc
 
-    captcha = detect_active_captcha(r1.text)
-    if captcha:
-        raise CaptchaRequiredError(
-            "A CAPTCHA challenge appeared on studzone2. Automatic login cannot proceed."
-        )
+        soup = BeautifulSoup(r1.text, "lxml")
+        form = soup.find("form")
+        user_el = soup.find("input", {"name": "txtusercheck"})
+        pwd_el = soup.find("input", {"name": "txtpwdcheck"})
+        if not (form and user_el and pwd_el):
+            missing = [
+                name
+                for name, el in (("form", form), ("txtusercheck", user_el), ("txtpwdcheck", pwd_el))
+                if el is None
+            ]
+            portal_logger.warning(
+                "portal_form_changed portal=studzone2 url=%s missing_fields=%s",
+                sanitize_portal_url_for_log(getattr(r1, "url", urls["sz2_login"])),
+                missing,
+            )
+            raise PortalChangedError(
+                "PSG Tech Studzone2's login page fields appear to have changed, so CampusOS could not sign in automatically."
+            )
 
-    soup = BeautifulSoup(r1.text, "lxml")
-    form = soup.find("form")
-    user_el = soup.find("input", {"name": "txtusercheck"})
-    pwd_el = soup.find("input", {"name": "txtpwdcheck"})
-    if not (form and user_el and pwd_el):
-        missing = [
-            name
-            for name, el in (("form", form), ("txtusercheck", user_el), ("txtpwdcheck", pwd_el))
-            if el is None
-        ]
-        portal_logger.warning(
-            "portal_form_changed portal=studzone2 url=%s missing_fields=%s",
-            sanitize_portal_url_for_log(getattr(r1, "url", urls["sz2_login"])),
-            missing,
-        )
-        raise PortalChangedError(
-            "PSG Tech Studzone2's login page fields appear to have changed, so CampusOS could not sign in automatically."
+        payload = _extract_form_hidden_inputs(form, soup)
+        payload.update(
+            {
+                "rdolst": "S",
+                "txtusercheck": roll_number.strip().upper(),
+                "txtpwdcheck": password,
+                "abcd3": "Login",
+            }
         )
 
-    payload: dict[str, str] = {}
-    for hidden in soup.find_all("input", {"type": re.compile(r"^hidden$", re.I)}):
-        name = hidden.get("name")
-        if name:
-            payload[name] = hidden.get("value", "")
-    payload.update(
-        {
-            "rdolst": "S",
-            "txtusercheck": roll_number.strip().upper(),
-            "txtpwdcheck": password,
-            "abcd3": "Login",
-        }
+        action = urljoin(r1.url, form.get("action") or "")
+
+        if delay_seconds > 0:
+            time.sleep(delay_seconds)
+        t1 = time.monotonic()
+        r2: requests.Response | None = None
+        try:
+            r2 = session.post(
+                action,
+                data=payload,
+                verify=cfg.verify_tls,
+                timeout=timeout_seconds,
+                allow_redirects=True,
+            )
+            elapsed_ms = (time.monotonic() - t1) * 1000.0
+            _log_portal_exchange(
+                "studzone2", "login_post", method="POST", target_url=action, elapsed_ms=elapsed_ms, resp=r2
+            )
+            _check_throttle_response(r2, context="studzone2 login")
+            status_code = int(getattr(r2, "status_code", 200) or 200)
+            if status_code in (404, 410):
+                raise PortalChangedError(
+                    "PSG Tech Studzone2's login endpoint appears to have changed."
+                )
+            if detect_stale_aspnet_error(r2.text):
+                if not stale_retried:
+                    stale_retried = True
+                    continue
+                raise StaleAspNetFieldsError(
+                    "PSG Tech Studzone2 rejected stale ASP.NET ViewState fields. Please try signing in again."
+                )
+            if status_code in _RETRYABLE_HTTP_STATUSES:
+                if attempt < max_transient_retries:
+                    time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly.",
+                    error_type="server_error",
+                )
+            r2.raise_for_status()
+        except (PortalThrottledError, PortalChangedError, StaleAspNetFieldsError, PortalUnavailableError):
+            raise
+        except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _log_portal_exchange(
+                "studzone2",
+                "login_post",
+                method="POST",
+                target_url=action,
+                elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                resp=r2,
+                exc=exc,
+            )
+            if attempt < max_transient_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            if isinstance(exc, requests.Timeout):
+                raise PortalTimeoutError(
+                    "PSG Tech Studzone2 timed out during sign-in. Please try again in a moment."
+                ) from exc
+            raise PortalUnavailableError(
+                "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
+            ) from exc
+        except requests.RequestException as exc:
+            _log_portal_exchange(
+                "studzone2",
+                "login_post",
+                method="POST",
+                target_url=action,
+                elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                resp=r2,
+                exc=exc,
+            )
+            raise PortalUnavailableError(
+                "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
+            ) from exc
+
+        captcha2 = detect_active_captcha(r2.text)
+        if captcha2:
+            raise CaptchaRequiredError("A CAPTCHA challenge appeared on studzone2.")
+
+        soup2 = BeautifulSoup(r2.text, "lxml")
+        if soup2.find("input", {"name": "txtpwdcheck"}):
+            if _THROTTLE_TEXT_RE.search(r2.text[:4096]):
+                raise PortalThrottledError(
+                    "The college portal temporarily restricted login on studzone2. Please wait before trying again.",
+                    retry_after=300,
+                    scope="student",
+                )
+            # NEVER retry wrong passwords!
+            raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
+
+        return session
+
+    raise PortalUnavailableError(
+        "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
     )
-
-    action = urljoin(r1.url, form.get("action") or "")
-
-    if delay_seconds > 0:
-        time.sleep(delay_seconds)
-    t1 = time.monotonic()
-    r2: requests.Response | None = None
-    try:
-        r2 = session.post(
-            action,
-            data=payload,
-            verify=cfg.verify_tls,
-            timeout=timeout_seconds,
-            allow_redirects=True,
-        )
-        elapsed_ms = (time.monotonic() - t1) * 1000.0
-        _log_portal_exchange(
-            "studzone2", "login_post", method="POST", target_url=action, elapsed_ms=elapsed_ms, resp=r2
-        )
-        _check_throttle_response(r2, context="studzone2 login")
-        if getattr(r2, "status_code", 200) in (404, 410):
-            raise PortalChangedError(
-                "PSG Tech Studzone2's login endpoint appears to have changed."
-            )
-        r2.raise_for_status()
-    except (PortalThrottledError, PortalChangedError):
-        raise
-    except requests.Timeout as exc:
-        _log_portal_exchange(
-            "studzone2", "login_post", method="POST", target_url=action, elapsed_ms=(time.monotonic() - t1) * 1000.0, resp=r2, exc=exc
-        )
-        raise PortalTimeoutError(
-            "PSG Tech Studzone2 timed out during sign-in. Please try again in a moment."
-        ) from exc
-    except requests.RequestException as exc:
-        _log_portal_exchange(
-            "studzone2", "login_post", method="POST", target_url=action, elapsed_ms=(time.monotonic() - t1) * 1000.0, resp=r2, exc=exc
-        )
-        raise PortalUnavailableError(
-            "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
-        ) from exc
-
-    captcha2 = detect_active_captcha(r2.text)
-    if captcha2:
-        raise CaptchaRequiredError("A CAPTCHA challenge appeared on studzone2.")
-
-    soup2 = BeautifulSoup(r2.text, "lxml")
-    if soup2.find("input", {"name": "txtpwdcheck"}):
-        if _THROTTLE_TEXT_RE.search(r2.text[:4096]):
-            raise PortalThrottledError(
-                "The college portal temporarily restricted login on studzone2. Please wait before trying again.",
-                retry_after=300,
-                scope="student",
-            )
-        raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
-
-    return session
 
 
 def authenticate_portals(
@@ -1120,19 +1448,47 @@ def _fetch_photo_candidate(
     }
 
     for idx, (_portal_tag, getter) in enumerate(attempts):
-        try:
-            pr = getter(resolved_url, headers=req_headers)
-        except Exception:
-            photo_logger.warning(
-                "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
-                url_pattern,
-            )
-            return None
+        pr = None
+        for retry_idx in range(min(2, sessions.config.max_retries) + 1):
+            try:
+                pr = getter(resolved_url, headers=req_headers)
+            except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+                if retry_idx < min(2, sessions.config.max_retries):
+                    time.sleep(_compute_retry_delay(retry_idx, sessions.config.retry_base_delay_seconds))
+                    continue
+                photo_logger.warning(
+                    "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
+                    url_pattern,
+                )
+                raise PortalUnavailableError("Photo fetch network error") from exc
+            except Exception as exc:
+                photo_logger.warning(
+                    "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
+                    url_pattern,
+                )
+                raise PortalUnavailableError("Photo fetch error") from exc
 
+            st = int(getattr(pr, "status_code", 0) or 0)
+            if st in _RETRYABLE_HTTP_STATUSES and retry_idx < min(2, sessions.config.max_retries):
+                time.sleep(_compute_retry_delay(retry_idx, sessions.config.retry_base_delay_seconds))
+                continue
+            break
+
+        assert pr is not None
         raw_bytes = pr.content or b""
         raw_ctype = (pr.headers.get("Content-Type") or "").split(";")[0].strip().lower() or "none"
         status_code = int(getattr(pr, "status_code", 0) or 0)
         size = len(raw_bytes)
+
+        if status_code >= 500 or status_code == 0:
+            photo_logger.warning(
+                "photo_fetch status=%d content_type=%s size=%d url_pattern=%s",
+                status_code,
+                raw_ctype,
+                size,
+                url_pattern,
+            )
+            raise PortalUnavailableError(f"Photo server error (HTTP {status_code})")
 
         if status_code == 200:
             validated = detect_image_content_type_and_bytes(raw_bytes)
@@ -1176,6 +1532,36 @@ def _fetch_photo_candidate(
     return None
 
 
+def _classify_fetch_exc(exc: BaseException) -> tuple[str, int]:
+    resp = getattr(exc, "response", None)
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    explicit = getattr(exc, "error_type", None)
+    if isinstance(explicit, str) and explicit:
+        return explicit, status_code
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return "timeout", status_code
+    if any(k in name for k in ("connect", "network", "readerror", "writeerror", "closeerror", "remoteprotocol", "chunked")):
+        return "connection_error", status_code
+    if status_code >= 500:
+        return "server_error", status_code
+    if status_code in (404, 410):
+        return "changed_html", status_code
+    return "unknown", status_code
+
+
+def _extract_page_antiforgery_token(html: str) -> str | None:
+    if not html or "__requestverificationtoken" not in html.lower():
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    tok = soup.find("input", {"name": "__RequestVerificationToken"})
+    if tok:
+        val = (tok.get("value") or "").strip()
+        if val:
+            return val
+    return None
+
+
 def fetch_profile_and_photo(
     sessions: PortalSessions,
 ) -> tuple[dict[str, Any], tuple[bytes, str] | None]:
@@ -1185,34 +1571,81 @@ def fetch_profile_and_photo(
     photo: tuple[bytes, str] | None = None
     sz1_page_url = sessions.url("sz1_profile")
     sz2_page_url = sessions.url("sz2_profile")
+    last_err_type: str | None = None
+    last_http_status = 0
+    photo_fetch_failed = False
 
     try:
         r1 = sessions.get_sz1(sessions.url("sz1_profile"))
+        last_http_status = int(getattr(r1, "status_code", 200) or 200)
         sz1_page_url = getattr(r1, "url", None) or sessions.url("sz1_profile")
         if _is_sz1_login_html(r1.text, sz1_page_url, sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        sz1_data, photo = parse_studzone_profile(r1.text)
-        if photo is not None:
-            photo_logger.info(
-                "photo_fetch status=200 content_type=%s size=%d url_pattern=data:%s;base64",
-                photo[1],
-                len(photo[0]),
-                photo[1],
-            )
-    except (PortalThrottledError, PortalSessionExpiredError):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken1 = detect_broken_html(r1.text)
+        if broken1 is not None:
+            last_err_type = broken1[0]
+            sz1_data = None
+        else:
+            parsed1, photo = parse_studzone_profile(r1.text)
+            if parsed1:
+                parsed_roll1 = (parsed1.get("fields") or {}).get("Roll No")
+                _assert_roll_matches(parsed_roll1, sessions.roll_number, page=sz1_page_url)
+                sz1_data = parsed1
+                if photo is not None:
+                    photo_logger.info(
+                        "photo_fetch status=200 content_type=%s size=%d url_pattern=data:%s;base64",
+                        photo[1],
+                        len(photo[0]),
+                        photo[1],
+                    )
+            elif _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("profile-card", "profile-info")
+            ):
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         sz1_data = None
 
     try:
         r2 = sessions.get_sz2(sessions.url("sz2_profile"))
+        if not last_http_status:
+            last_http_status = int(getattr(r2, "status_code", 200) or 200)
         sz2_page_url = getattr(r2, "url", None) or sessions.url("sz2_profile")
-        if _is_sz2_login_html(r2.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        sz2_data = parse_studzone2_profile(r2.text)
-    except (PortalThrottledError, PortalSessionExpiredError):
+        if _is_sz2_login_html(r2.text, sz2_page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken2 = detect_broken_html(r2.text)
+        if broken2 is not None:
+            if not last_err_type:
+                last_err_type = broken2[0]
+            sz2_data = None
+        else:
+            parsed2 = parse_studzone2_profile(r2.text)
+            parsed_roll2 = (parsed2.get("academic") or {}).get("Rollno")
+            _assert_roll_matches(parsed_roll2, sessions.roll_number, page=sz2_page_url)
+            if (
+                parsed2.get("academic")
+                or parsed2.get("guardianName")
+                or parsed2.get("contact")
+                or parsed2.get("photoCandidates")
+            ):
+                sz2_data = parsed2
+            elif _looks_like_changed_portal_html(
+                r2.text, portal="sz2", expected_markers=("itstud", "dlsacad", "imgstud")
+            ):
+                if not last_err_type:
+                    last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        err2, st2 = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err2
+        if st2 and not last_http_status:
+            last_http_status = st2
         sz2_data = None
 
     if photo is None and sz1_data:
@@ -1220,13 +1653,16 @@ def fetch_profile_and_photo(
         if not sz1_candidates and sz1_data.get("photoSrc"):
             sz1_candidates = [sz1_data["photoSrc"]]
         for cand in sz1_candidates:
-            photo = _fetch_photo_candidate(
-                sessions,
-                cand,
-                page_url=sz1_page_url,
-                portal_root=sessions.config.sz1_base.rstrip("/") + "/",
-                preferred_portal="sz1",
-            )
+            try:
+                photo = _fetch_photo_candidate(
+                    sessions,
+                    cand,
+                    page_url=sz1_page_url,
+                    portal_root=sessions.config.sz1_base.rstrip("/") + "/",
+                    preferred_portal="sz1",
+                )
+            except Exception:
+                photo_fetch_failed = True
             if photo is not None:
                 break
 
@@ -1235,18 +1671,30 @@ def fetch_profile_and_photo(
         if not sz2_candidates and sz2_data.get("photoSrc"):
             sz2_candidates = [sz2_data["photoSrc"]]
         for cand in sz2_candidates:
-            photo = _fetch_photo_candidate(
-                sessions,
-                cand,
-                page_url=sz2_page_url,
-                portal_root=sessions.config.sz2_base.rstrip("/") + "/",
-                preferred_portal="sz2",
-            )
+            try:
+                photo = _fetch_photo_candidate(
+                    sessions,
+                    cand,
+                    page_url=sz2_page_url,
+                    portal_root=sessions.config.sz2_base.rstrip("/") + "/",
+                    preferred_portal="sz2",
+                )
+            except Exception:
+                photo_fetch_failed = True
             if photo is not None:
                 break
 
     if sz1_data is None and sz2_data is None:
-        return make_result("error", None, "Unable to fetch profile from either portal."), None
+        return (
+            make_result(
+                "error",
+                None,
+                "Unable to fetch profile from either portal.",
+                error_type=last_err_type or "unknown",
+                http_status=last_http_status,
+            ),
+            None,
+        )
 
     if photo is None:
         photo_logger.info(
@@ -1254,7 +1702,11 @@ def fetch_profile_and_photo(
             sanitize_photo_url_pattern(sz2_page_url if sz2_data else sz1_page_url),
         )
 
-    return merge_profiles(sessions.roll_number, sz1_data, sz2_data, has_photo=photo is not None), photo
+    merged = merge_profiles(sessions.roll_number, sz1_data, sz2_data, has_photo=photo is not None)
+    if photo_fetch_failed and isinstance(merged.get("data"), dict):
+        merged["data"]["photoFetchFailed"] = True
+    merged["httpStatus"] = last_http_status or 200
+    return merged, photo
 
 
 def _resolve_same_host_portal_url(raw_url: str, page_url: str, allowed_host: str) -> str | None:
@@ -1294,9 +1746,13 @@ def fetch_attendance(
 ) -> dict[str, Any]:
     try:
         r1 = sessions.get_sz1(sessions.url("sz1_attendance"))
+        http_status = int(getattr(r1, "status_code", 200) or 200)
         page_url = getattr(r1, "url", None) or sessions.url("sz1_attendance")
         if _is_sz1_login_html(r1.text, page_url, sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(r1.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
 
         ajax_cfg = extract_attendance_ajax_config(r1.text)
         if ajax_cfg:
@@ -1305,9 +1761,14 @@ def fetch_attendance(
             )
             if not ajax_url:
                 return make_result(
-                    "error", None, "Attendance AJAX endpoint pointed outside the trusted portal host."
+                    "error",
+                    None,
+                    "Attendance AJAX endpoint pointed outside the trusted portal host.",
+                    error_type="changed_html",
+                    http_status=http_status,
                 )
             page_size = 1000
+            anti_tok = _extract_page_antiforgery_token(r1.text)
             ajax_headers = {
                 "Referer": page_url,
                 "X-Requested-With": "XMLHttpRequest",
@@ -1315,14 +1776,14 @@ def fetch_attendance(
             }
             for _attempt in range(2):
                 params = {"draw": "1", "start": "0", "length": str(page_size)}
+                if anti_tok and ajax_cfg.get("method") == "POST":
+                    params["__RequestVerificationToken"] = anti_tok
                 if ajax_cfg.get("method") == "POST":
-                    r_ajax = sessions.post_sz1_readonly_raw(ajax_url, data=params, headers=ajax_headers)
-                    _check_throttle_response(r_ajax, context="attendance ajax")
-                    r_ajax.raise_for_status()
+                    r_ajax = sessions.post_sz1_readonly(ajax_url, data=params, headers=ajax_headers)
                 else:
                     r_ajax = sessions.get_sz1(_append_query_params(ajax_url, params), headers=ajax_headers)
                 if _is_sz1_login_html(r_ajax.text, getattr(r_ajax, "url", "") or "", sessions.config.sz1_base):
-                    raise PortalSessionExpiredError("Studzone1 session expired.")
+                    raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
                 ajax_json = r_ajax.json()
                 total_records = _extract_ajax_records_total(ajax_json)
                 if total_records is not None and total_records > page_size:
@@ -1340,21 +1801,51 @@ def fetch_attendance(
                 r1.text, course_name_map=course_name_map, fallback_roll=sessions.roll_number
             )
 
+        if isinstance(result.get("data"), dict):
+            _assert_roll_matches(
+                result["data"].get("rollNumber"),
+                sessions.roll_number,
+                page=page_url,
+            )
+
         if result["status"] == "not_published":
+            if _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("id=\"example\"", "course code", "student percentage")
+            ):
+                return make_result(
+                    "error",
+                    None,
+                    "Attendance page format appears to have changed.",
+                    error_type="changed_html",
+                    http_status=http_status,
+                )
             try:
                 r2 = sessions.get_sz2(sessions.url("sz2_attendance"))
+                if _is_sz2_login_html(r2.text, getattr(r2, "url", "") or "", sessions.config.sz2_base):
+                    raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
                 sz2_msg = parse_studzone2_attendance_status(r2.text)
                 if sz2_msg:
                     result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
-            except PortalThrottledError:
+            except (PortalThrottledError, PortalSessionExpiredError):
                 raise
             except Exception:
                 pass
+
+        if result.get("status") == "error" and not result.get("errorType"):
+            result["errorType"] = "partial_html"
+        result["httpStatus"] = http_status
         return result
-    except (PortalThrottledError, PortalSessionExpiredError):
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch attendance: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch attendance: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 def verify_course_plan_pdf(
@@ -1420,30 +1911,83 @@ def fetch_courses(
     sz2_current = None
     sz1_cp = None
     courseplan_check_error = False
+    last_err_type: str | None = None
+    last_http_status = 0
 
     try:
-        html2 = course_selection_html or sessions.get_sz2(sessions.url("sz2_grades")).text
-        sz2_current = parse_course_selection_current(html2)
-    except PortalThrottledError:
+        if course_selection_html is not None:
+            html2 = course_selection_html
+            sz2_url = sessions.url("sz2_grades")
+        else:
+            r2 = sessions.get_sz2(sessions.url("sz2_grades"))
+            last_http_status = int(getattr(r2, "status_code", 200) or 200)
+            sz2_url = getattr(r2, "url", "") or sessions.url("sz2_grades")
+            html2 = r2.text
+        if _is_sz2_login_html(html2, sz2_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken2 = detect_broken_html(html2)
+        if broken2 is not None:
+            last_err_type = broken2[0]
+            sz2_current = None
+        else:
+            parsed2 = parse_course_selection_current(html2)
+            if parsed2.get("courses") or not _looks_like_changed_portal_html(
+                html2, portal="sz2", expected_markers=("prettydatagrid3", "pdgcourse", "course")
+            ):
+                sz2_current = parsed2
+            else:
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         sz2_current = None
 
     try:
         r1 = sessions.get_sz1(sessions.url("sz1_courseplan"))
-        if _is_sz1_login_html(r1.text, getattr(r1, "url", "") or "", sessions.config.sz1_base):
+        if not last_http_status:
+            last_http_status = int(getattr(r1, "status_code", 200) or 200)
+        sz1_url = getattr(r1, "url", "") or sessions.url("sz1_courseplan")
+        if _is_sz1_login_html(r1.text, sz1_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken1 = detect_broken_html(r1.text)
+        if broken1 is not None:
+            if not last_err_type:
+                last_err_type = broken1[0]
             sz1_cp = None
             courseplan_check_error = True
         else:
-            sz1_cp = parse_courseplan_courses(r1.text)
-    except PortalThrottledError:
+            parsed1 = parse_courseplan_courses(r1.text)
+            if parsed1 or not _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("courseplan", "coursecode")
+            ):
+                sz1_cp = parsed1
+            else:
+                if not last_err_type:
+                    last_err_type = "changed_html"
+                sz1_cp = None
+                courseplan_check_error = True
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
-    except Exception:
+    except Exception as exc:
+        err1, st1 = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err1
+        if st1 and not last_http_status:
+            last_http_status = st1
         sz1_cp = None
         courseplan_check_error = True
 
     if sz2_current is None and sz1_cp is None:
-        return make_result("error", None, "Failed to fetch enrolled courses.")
+        return make_result(
+            "error",
+            None,
+            "Failed to fetch enrolled courses.",
+            error_type=last_err_type or "unknown",
+            http_status=last_http_status,
+        )
 
     pdf_statuses: dict[str, str] = {}
     if sz1_cp is not None:
@@ -1468,12 +2012,14 @@ def fetch_courses(
                 form_data=form_data,
             )
 
-    return merge_courses(
+    merged = merge_courses(
         sz2_current,
         sz1_cp,
         pdf_statuses=pdf_statuses,
         courseplan_check_error=courseplan_check_error,
     )
+    merged["httpStatus"] = last_http_status or 200
+    return merged
 
 
 def fetch_timetable(
@@ -1482,13 +2028,37 @@ def fetch_timetable(
 ) -> dict[str, Any]:
     try:
         resp = sessions.get_sz1(sessions.url("sz1_timetable"))
-        if _is_sz1_login_html(resp.text, getattr(resp, "url", "") or "", sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        return parse_weekly_timetable(resp.text, credits_by_code=credits_by_code)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = getattr(resp, "url", "") or sessions.url("sz1_timetable")
+        if _is_sz1_login_html(resp.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_weekly_timetable(resp.text, credits_by_code=credits_by_code)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz1", expected_markers=("timetable-table", "time table")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch timetable: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 def fetch_internal_marks(
@@ -1499,72 +2069,169 @@ def fetch_internal_marks(
 ) -> dict[str, Any]:
     try:
         r_reg = sessions.get_sz1(sessions.url("sz1_ca_marks"))
-        if _is_sz1_login_html(r_reg.text, getattr(r_reg, "url", "") or "", sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
+        http_status = int(getattr(r_reg, "status_code", 200) or 200)
+        page_url = getattr(r_reg, "url", "") or sessions.url("sz1_ca_marks")
+        if _is_sz1_login_html(r_reg.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(r_reg.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
         reg = parse_ca_marks(
             r_reg.text,
             semester_label=semester_label,
             ca_pattern=ca_pattern,
             term_key=term_key,
         )
+        if reg["status"] == "not_published" and _looks_like_changed_portal_html(
+            r_reg.text, portal="sz1", expected_markers=("camarks", "assessment marks", "course code", "no-data-ca")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Internal marks page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch internal marks: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch internal marks: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
     oe = None
     try:
         r_oe = sessions.get_sz1(sessions.url("sz1_ca_marks_oe"))
-        oe = parse_ca_marks(
-            r_oe.text,
-            semester_label=semester_label,
-            ca_pattern=ca_pattern,
-            term_key=term_key,
-        )
-    except PortalThrottledError:
+        if _is_sz1_login_html(r_oe.text, getattr(r_oe, "url", "") or "", sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        if detect_broken_html(r_oe.text) is None:
+            oe = parse_ca_marks(
+                r_oe.text,
+                semester_label=semester_label,
+                ca_pattern=ca_pattern,
+                term_key=term_key,
+            )
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception:
         oe = None
 
-    return merge_ca_marks(reg, oe)
+    merged = merge_ca_marks(reg, oe)
+    merged["httpStatus"] = http_status
+    return merged
 
 
 def fetch_ca_timetable(sessions: PortalSessions) -> dict[str, Any]:
     try:
         resp = sessions.get_sz1(sessions.url("sz1_ca_timetable"))
-        if _is_sz1_login_html(resp.text, getattr(resp, "url", "") or "", sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        return parse_ca_test_timetable(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = getattr(resp, "url", "") or sessions.url("sz1_ca_timetable")
+        if _is_sz1_login_html(resp.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_ca_test_timetable(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz1", expected_markers=("test-card", "ca test", "timetable", "no-data")
+        ):
+            return make_result(
+                "error",
+                None,
+                "CA test timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch CA timetable: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch CA timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 def fetch_exam_timetable(sessions: PortalSessions) -> dict[str, Any]:
     try:
         resp = sessions.get_sz2(sessions.url("sz2_exam_timetable"))
-        if _is_sz2_login_html(resp.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        return parse_semester_exam_timetable(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = getattr(resp, "url", "") or sessions.url("sz2_exam_timetable")
+        if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_semester_exam_timetable(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz2", expected_markers=("dgresult", "lblexamname", "exam")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Exam timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
+        err_type, st = _classify_fetch_exc(exc)
         return make_result(
-            "error", None, f"Failed to fetch semester exam timetable: {type(exc).__name__}"
+            "error",
+            None,
+            f"Failed to fetch semester exam timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
         )
 
 
 def fetch_seating(sessions: PortalSessions) -> dict[str, Any]:
     try:
         resp = sessions.get_sz2(sessions.url("sz2_seating"))
-        if _is_sz2_login_html(resp.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        return parse_exam_seating(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = getattr(resp, "url", "") or sessions.url("sz2_seating")
+        if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_exam_seating(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz2", expected_markers=("seating", "epswfseating", "hall", "instructions")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Exam seating page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch seating: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch seating: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 def fetch_grades(
@@ -1574,31 +2241,88 @@ def fetch_grades(
     cs_parsed = None
     prov_parsed = None
     raw_cs_html = course_selection_html
+    last_err_type: str | None = None
+    last_http_status = 0
 
     try:
         if raw_cs_html is None:
             r_cs = sessions.get_sz2(sessions.url("sz2_grades"))
-            if _is_sz2_login_html(r_cs.text):
-                raise PortalSessionExpiredError("Studzone2 session expired.")
+            last_http_status = int(getattr(r_cs, "status_code", 200) or 200)
+            cs_url = getattr(r_cs, "url", "") or sessions.url("sz2_grades")
+            if _is_sz2_login_html(r_cs.text, cs_url, sessions.config.sz2_base):
+                raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
             raw_cs_html = r_cs.text
-        cs_parsed = parse_course_selection_grades(raw_cs_html, fallback_roll=sessions.roll_number)
-    except (PortalThrottledError, PortalSessionExpiredError):
+        else:
+            cs_url = sessions.url("sz2_grades")
+        broken_cs = detect_broken_html(raw_cs_html)
+        if broken_cs is not None:
+            last_err_type = broken_cs[0]
+            cs_parsed = None
+        else:
+            parsed_cs = parse_course_selection_grades(raw_cs_html, fallback_roll=sessions.roll_number)
+            _assert_roll_matches(parsed_cs.get("rollNumber"), sessions.roll_number, page=cs_url)
+            if parsed_cs.get("semesters") or not _looks_like_changed_portal_html(
+                raw_cs_html, portal="sz2", expected_markers=("pdgcourse", "prettydatagrid3", "course")
+            ):
+                cs_parsed = parsed_cs
+            else:
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         cs_parsed = None
 
     try:
         r_prov = sessions.get_sz2(sessions.url("sz2_exam_result"))
-        prov_parsed = parse_provisional_exam_result(r_prov.text)
-    except PortalThrottledError:
+        if not last_http_status:
+            last_http_status = int(getattr(r_prov, "status_code", 200) or 200)
+        prov_url = getattr(r_prov, "url", "") or sessions.url("sz2_exam_result")
+        if _is_sz2_login_html(r_prov.text, prov_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken_p = detect_broken_html(r_prov.text)
+        if broken_p is not None:
+            if not last_err_type:
+                last_err_type = broken_p[0]
+            prov_parsed = None
+        else:
+            parsed_p = parse_provisional_exam_result(r_prov.text)
+            if parsed_p.get("rollNumber"):
+                _assert_roll_matches(parsed_p.get("rollNumber"), sessions.roll_number, page=prov_url)
+            if parsed_p.get("semesters") or not _looks_like_changed_portal_html(
+                r_prov.text, portal="sz2", expected_markers=("dgresult", "result")
+            ):
+                prov_parsed = parsed_p
+            else:
+                if not last_err_type:
+                    last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        err_p, st_p = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err_p
+        if st_p and not last_http_status:
+            last_http_status = st_p
         prov_parsed = None
 
     if cs_parsed is None and prov_parsed is None:
-        return make_result("error", None, "Failed to fetch semester grades."), raw_cs_html
+        return (
+            make_result(
+                "error",
+                None,
+                "Failed to fetch semester grades.",
+                error_type=last_err_type or "unknown",
+                http_status=last_http_status,
+            ),
+            raw_cs_html,
+        )
 
-    return merge_semester_grades(cs_parsed, prov_parsed, fallback_roll=sessions.roll_number), raw_cs_html
+    merged = merge_semester_grades(cs_parsed, prov_parsed, fallback_roll=sessions.roll_number)
+    merged["httpStatus"] = last_http_status or 200
+    return merged, raw_cs_html
 
 
 def fetch_holidays(
@@ -1610,25 +2334,89 @@ def fetch_holidays(
     portal_config: PortalConfig | None = None,
 ) -> dict[str, Any]:
     cfg = portal_config or PortalConfig(timeout_seconds=timeout_seconds)
-    try:
-        resp = requests.get(
-            cfg.urls()["academic_schedule"],
-            headers=DEFAULT_HEADERS,
-            verify=cfg.verify_tls,
-            timeout=timeout_seconds,
-        )
-        resp.raise_for_status()
-        calendars = resp.json()
-        if isinstance(calendars, list):
-            return parse_academic_schedule(
+    url = cfg.urls()["academic_schedule"]
+    max_retries = cfg.max_retries
+    last_err_type = "connection_error"
+    last_status = 0
+
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        resp: requests.Response | None = None
+        try:
+            resp = requests.get(
+                url,
+                headers=DEFAULT_HEADERS,
+                verify=cfg.verify_tls,
+                timeout=timeout_seconds,
+            )
+            _log_portal_exchange(
+                "academic_schedule",
+                f"attempt_{attempt}",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=resp,
+            )
+            last_status = int(getattr(resp, "status_code", 0) or 0)
+            _check_throttle_response(resp, context="academic schedule")
+            if last_status in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            resp.raise_for_status()
+            calendars = resp.json()
+            if not isinstance(calendars, list):
+                return make_result(
+                    "error",
+                    None,
+                    "Academic schedule returned an unexpected response format.",
+                    error_type="changed_html",
+                    http_status=last_status,
+                )
+            parsed = parse_academic_schedule(
                 calendars,
                 semester_number=semester_number,
                 programme=programme,
                 configured_last_working_day=configured_last_working_day,
             )
-    except Exception:
-        pass
-    return build_calendar_metadata(configured_last_working_day=configured_last_working_day)
+            parsed["httpStatus"] = last_status or 200
+            return parsed
+        except PortalThrottledError:
+            raise
+        except _SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _log_portal_exchange(
+                "academic_schedule",
+                f"attempt_{attempt}",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=resp,
+                exc=exc,
+            )
+            last_err_type, _ = _classify_fetch_exc(exc)
+            if attempt < max_retries:
+                time.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+        except ValueError:
+            return make_result(
+                "error",
+                None,
+                "Academic schedule returned malformed JSON.",
+                error_type="partial_html",
+                http_status=last_status,
+            )
+        except Exception as exc:
+            last_err_type, st = _classify_fetch_exc(exc)
+            if st:
+                last_status = st
+            break
+
+    return make_result(
+        "error",
+        None,
+        "Academic schedule could not be loaded from the portal.",
+        error_type=last_err_type,
+        http_status=last_status,
+    )
 
 
 def fetch_course_plan_pdf(sessions: PortalSessions, course_code: str) -> tuple[bytes, str] | None:
@@ -1795,31 +2583,57 @@ class AsyncPortalSessions:
         self,
         fn,
         *,
-        max_retries: int = 2,
+        portal: Literal["sz1", "sz2"] = "sz1",
+        target_url: str = "",
+        method: str = "GET",
+        max_retries: int | None = None,
     ) -> httpx.Response:
         """
-        Bounded jittered exponential backoff ONLY for idempotent read-only GETs
-        on transient network/502/504 errors. Never retries 429, 401, 403, or 404.
+        Strictly increasing backoff (up to 3 retries) ONLY for idempotent read-only requests
+        on timeouts, connection/network errors, and temporary server errors (500/502/503 without
+        Retry-After/504). Never retries 429, 401, 403, 404, or wrong passwords.
         """
+        retries_limit = self.config.max_retries if max_retries is None else max(0, int(max_retries))
+        base_delay = self.config.retry_base_delay_seconds
         last_exc: Exception | None = None
-        for attempt in range(max_retries + 1):
+        for attempt in range(retries_limit + 1):
+            t0 = time.monotonic()
             try:
                 resp = await fn()
             except PortalConnectionCapError:
                 raise
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+            except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+                _log_portal_exchange(
+                    f"studzone{'1' if portal == 'sz1' else '2'}",
+                    f"attempt_{attempt}",
+                    method=method,
+                    target_url=target_url,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    exc=exc,
+                )
                 last_exc = exc
-                if attempt >= max_retries:
+                if attempt >= retries_limit:
                     raise
-                backoff = (0.3 * (2**attempt)) + random.uniform(0.05, 0.2)
-                await asyncio.sleep(min(backoff, 2.5))
+                await asyncio.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
 
-            _check_throttle_response(resp)
+            _log_portal_exchange(
+                f"studzone{'1' if portal == 'sz1' else '2'}",
+                f"attempt_{attempt}",
+                method=method,
+                target_url=target_url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=resp,
+            )
+            _check_throttle_response(resp, context=f"studzone{'1' if portal == 'sz1' else '2'}")
             status_code = int(getattr(resp, "status_code", 0) or 0)
-            if status_code in (502, 504) and attempt < max_retries:
-                backoff = (0.3 * (2**attempt)) + random.uniform(0.05, 0.2)
-                await asyncio.sleep(min(backoff, 2.5))
+            if status_code in (401, 403):
+                raise PortalSessionExpiredError(
+                    f"Studzone{'1' if portal == 'sz1' else '2'} session expired (HTTP {status_code}).",
+                    portal=portal,
+                )
+            if status_code in _RETRYABLE_HTTP_STATUSES and attempt < retries_limit:
+                await asyncio.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
             return resp
         assert last_exc is not None
@@ -1839,7 +2653,10 @@ class AsyncPortalSessions:
         self, url: str, *, headers: dict[str, str] | None = None
     ) -> httpx.Response:
         resp = await self._request_with_readonly_backoff(
-            lambda: self.get_sz1_raw(url, headers=headers)
+            lambda: self.get_sz1_raw(url, headers=headers),
+            portal="sz1",
+            target_url=url,
+            method="GET",
         )
         resp.raise_for_status()
         return resp
@@ -1858,6 +2675,22 @@ class AsyncPortalSessions:
             self._sz1_last_req = time.monotonic()
             return resp
 
+    async def post_sz1_readonly(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        resp = await self._request_with_readonly_backoff(
+            lambda: self.post_sz1_readonly_raw(url, data=data, headers=headers),
+            portal="sz1",
+            target_url=url,
+            method="POST",
+        )
+        resp.raise_for_status()
+        return resp
+
     async def get_sz2_raw(
         self, url: str, *, headers: dict[str, str] | None = None
     ) -> httpx.Response:
@@ -1872,10 +2705,94 @@ class AsyncPortalSessions:
         self, url: str, *, headers: dict[str, str] | None = None
     ) -> httpx.Response:
         resp = await self._request_with_readonly_backoff(
-            lambda: self.get_sz2_raw(url, headers=headers)
+            lambda: self.get_sz2_raw(url, headers=headers),
+            portal="sz2",
+            target_url=url,
+            method="GET",
         )
         resp.raise_for_status()
         return resp
+
+
+async def _async_get_login_page(
+    client: httpx.AsyncClient,
+    portal_name: str,
+    url: str,
+    *,
+    cfg: PortalConfig,
+    connection_cap: PortalConnectionCap | None = None,
+) -> httpx.Response:
+    """Fetches a login page with no-cache headers and up to 3 transient retries (never retries 429/404)."""
+    max_retries = cfg.max_retries
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        r1: httpx.Response | None = None
+        try:
+            async with _maybe_cap(connection_cap):
+                r1 = await client.get(
+                    url,
+                    headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+                )
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=r1,
+            )
+            _check_throttle_response(r1, context=portal_name)
+            if r1.status_code in (404, 410):
+                raise PortalChangedError(
+                    f"PSG Tech {portal_name.title()}'s login page URL appears to have changed."
+                )
+            if r1.status_code in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            r1.raise_for_status()
+            return r1
+        except (PortalThrottledError, PortalConnectionCapError, PortalChangedError):
+            raise
+        except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=r1,
+                exc=exc,
+            )
+            last_exc = exc
+            if attempt < max_retries:
+                await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                continue
+            if isinstance(exc, httpx.TimeoutException):
+                raise PortalTimeoutError(
+                    f"PSG Tech {portal_name.title()} timed out while loading the login page. Please try again in a moment."
+                ) from exc
+            raise PortalUnavailableError(
+                f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly."
+            ) from exc
+        except httpx.HTTPError as exc:
+            _log_portal_exchange(
+                portal_name,
+                "login_get",
+                method="GET",
+                target_url=url,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                resp=r1,
+                exc=exc,
+            )
+            raise PortalUnavailableError(
+                f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly.",
+                error_type="server_error" if r1 is not None and r1.status_code >= 500 else "connection_error",
+            ) from exc
+    assert last_exc is not None
+    raise PortalUnavailableError(
+        f"PSG Tech {portal_name.title()} appears to be down or unreachable right now. Please try again shortly."
+    ) from last_exc
 
 
 async def async_login_studzone1(
@@ -1885,167 +2802,167 @@ async def async_login_studzone1(
     portal_config: PortalConfig | None = None,
     connection_cap: PortalConnectionCap | None = None,
 ) -> httpx.AsyncClient:
-    """Single-attempt async login to studzone1 with its own isolated client. NEVER auto-retries."""
+    """Async login to studzone1 with its own isolated client. NEVER retries wrong passwords, CAPTCHAs, or 429s."""
     cfg = portal_config or PortalConfig()
     urls = cfg.urls()
     client = _new_async_http_client(cfg)
     try:
-        t0 = time.monotonic()
-        r1: httpx.Response | None = None
-        try:
-            async with _maybe_cap(connection_cap):
-                r1 = await client.get(urls["sz1_login"])
-            _log_portal_exchange(
+        stale_retried = False
+        max_transient_retries = cfg.max_retries
+        for attempt in range(max_transient_retries + 1):
+            r1 = await _async_get_login_page(
+                client,
                 "studzone1",
-                "login_get",
-                method="GET",
-                target_url=urls["sz1_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
+                urls["sz1_login"],
+                cfg=cfg,
+                connection_cap=connection_cap,
             )
-            _check_throttle_response(r1, context="studzone1")
-            if r1.status_code in (404, 410):
+
+            if detect_active_captcha(r1.text):
+                raise CaptchaRequiredError(
+                    "A CAPTCHA challenge appeared on studzone. Automatic login cannot proceed."
+                )
+
+            soup = BeautifulSoup(r1.text, "lxml")
+            form = soup.find("form")
+            roll_el = soup.find("input", {"name": "rollno"})
+            pwd_el = soup.find("input", {"name": "password"})
+            if not (form and roll_el and pwd_el):
+                missing = [
+                    name
+                    for name, el in (("form", form), ("rollno", roll_el), ("password", pwd_el))
+                    if el is None
+                ]
+                portal_logger.warning(
+                    "portal_form_changed portal=studzone1 url=%s missing_fields=%s",
+                    sanitize_portal_url_for_log(r1.url),
+                    missing,
+                )
                 raise PortalChangedError(
-                    "PSG Tech Studzone's login page URL appears to have changed."
+                    "PSG Tech Studzone's login page fields appear to have changed, so CampusOS could not sign in automatically."
                 )
-            r1.raise_for_status()
-        except (PortalThrottledError, PortalConnectionCapError, PortalChangedError):
-            raise
-        except httpx.TimeoutException as exc:
-            _log_portal_exchange(
-                "studzone1",
-                "login_get",
-                method="GET",
-                target_url=urls["sz1_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
-                exc=exc,
-            )
-            raise PortalTimeoutError(
-                "PSG Tech Studzone timed out while loading the login page. Please try again in a moment."
-            ) from exc
-        except httpx.HTTPError as exc:
-            _log_portal_exchange(
-                "studzone1",
-                "login_get",
-                method="GET",
-                target_url=urls["sz1_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
-                exc=exc,
-            )
-            raise PortalUnavailableError(
-                "PSG Tech Studzone appears to be down or unreachable right now. Please try again shortly."
-            ) from exc
 
-        if detect_active_captcha(r1.text):
-            raise CaptchaRequiredError(
-                "A CAPTCHA challenge appeared on studzone. Automatic login cannot proceed."
+            payload = _extract_form_hidden_inputs(form, soup)
+            token_el = soup.find("input", {"name": "__RequestVerificationToken"})
+            if token_el is not None:
+                payload.setdefault("__RequestVerificationToken", token_el.get("value", "") or "")
+            else:
+                payload.setdefault("__RequestVerificationToken", "")
+            payload.update(
+                {
+                    "rollno": roll_number.strip().upper(),
+                    "password": password,
+                    "chkterms": "on",
+                }
             )
+            r1_url = str(r1.url)
+            action = urljoin(r1_url, form.get("action") or "")
 
-        soup = BeautifulSoup(r1.text, "lxml")
-        form = soup.find("form")
-        roll_el = soup.find("input", {"name": "rollno"})
-        pwd_el = soup.find("input", {"name": "password"})
-        if not (form and roll_el and pwd_el):
-            missing = [
-                name
-                for name, el in (("form", form), ("rollno", roll_el), ("password", pwd_el))
-                if el is None
-            ]
-            portal_logger.warning(
-                "portal_form_changed portal=studzone1 url=%s missing_fields=%s",
-                sanitize_portal_url_for_log(r1.url),
-                missing,
-            )
-            raise PortalChangedError(
-                "PSG Tech Studzone's login page fields appear to have changed, so CampusOS could not sign in automatically."
-            )
+            if cfg.delay_seconds > 0:
+                await asyncio.sleep(cfg.delay_seconds)
 
-        token_el = soup.find("input", {"name": "__RequestVerificationToken"})
-        r1_url = str(r1.url)
-        action = urljoin(r1_url, form.get("action") or "")
-
-        if cfg.delay_seconds > 0:
-            await asyncio.sleep(cfg.delay_seconds)
-
-        t1 = time.monotonic()
-        r2: httpx.Response | None = None
-        try:
-            async with _maybe_cap(connection_cap):
-                r2 = await client.post(
-                    action,
-                    data={
-                        "rollno": roll_number.strip().upper(),
-                        "password": password,
-                        "chkterms": "on",
-                        "__RequestVerificationToken": token_el.get("value", "") if token_el else "",
-                    },
+            t1 = time.monotonic()
+            r2: httpx.Response | None = None
+            try:
+                async with _maybe_cap(connection_cap):
+                    r2 = await client.post(action, data=payload)
+                _log_portal_exchange(
+                    "studzone1",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
                 )
-            _log_portal_exchange(
-                "studzone1",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-            )
-            _check_throttle_response(r2, context="studzone1 login")
-            if r2.status_code in (404, 410):
-                raise PortalChangedError(
-                    "PSG Tech Studzone's login submission endpoint appears to have changed."
+                _check_throttle_response(r2, context="studzone1 login")
+                if r2.status_code in (404, 410):
+                    raise PortalChangedError(
+                        "PSG Tech Studzone's login submission endpoint appears to have changed."
+                    )
+                if detect_stale_aspnet_error(r2.text):
+                    if not stale_retried:
+                        stale_retried = True
+                        continue
+                    raise StaleAspNetFieldsError(
+                        "PSG Tech Studzone rejected the login form token. Please try signing in again."
+                    )
+                if r2.status_code in _RETRYABLE_HTTP_STATUSES:
+                    if attempt < max_transient_retries:
+                        await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                        continue
+                    raise PortalUnavailableError(
+                        "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly.",
+                        error_type="server_error",
+                    )
+                r2.raise_for_status()
+            except (
+                PortalThrottledError,
+                PortalConnectionCapError,
+                PortalChangedError,
+                StaleAspNetFieldsError,
+                PortalUnavailableError,
+            ):
+                raise
+            except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+                _log_portal_exchange(
+                    "studzone1",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
+                    exc=exc,
                 )
-            r2.raise_for_status()
-        except (PortalThrottledError, PortalConnectionCapError, PortalChangedError):
-            raise
-        except httpx.TimeoutException as exc:
-            _log_portal_exchange(
-                "studzone1",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-                exc=exc,
-            )
-            raise PortalTimeoutError(
-                "PSG Tech Studzone timed out while verifying your sign-in. Please try again in a moment."
-            ) from exc
-        except httpx.HTTPError as exc:
-            _log_portal_exchange(
-                "studzone1",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-                exc=exc,
-            )
-            raise PortalUnavailableError(
-                "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
-            ) from exc
+                if attempt < max_transient_retries:
+                    await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+                if isinstance(exc, httpx.TimeoutException):
+                    raise PortalTimeoutError(
+                        "PSG Tech Studzone timed out while verifying your sign-in. Please try again in a moment."
+                    ) from exc
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
+                ) from exc
+            except httpx.HTTPError as exc:
+                _log_portal_exchange(
+                    "studzone1",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
+                    exc=exc,
+                )
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
+                ) from exc
 
-        if detect_active_captcha(r2.text):
-            raise CaptchaRequiredError("A CAPTCHA challenge appeared after submitting studzone login.")
+            if detect_active_captcha(r2.text):
+                raise CaptchaRequiredError("A CAPTCHA challenge appeared after submitting studzone login.")
 
-        soup2 = BeautifulSoup(r2.text, "lxml")
-        still_on_login = bool(
-            soup2.find("input", {"name": "password"}) and soup2.find("input", {"name": "rollno"})
+            soup2 = BeautifulSoup(r2.text, "lxml")
+            still_on_login = bool(
+                soup2.find("input", {"name": "password"}) and soup2.find("input", {"name": "rollno"})
+            )
+            if still_on_login:
+                err_msg = "Incorrect roll number or password."
+                m = re.search(r'"message"\s*:\s*"([^"]{1,160})"', r2.text)
+                if m:
+                    err_msg = m.group(1)
+                if _THROTTLE_TEXT_RE.search(err_msg) or _THROTTLE_TEXT_RE.search(r2.text[:4096]):
+                    raise PortalThrottledError(
+                        "The college portal temporarily restricted login for this account. Please wait before trying again.",
+                        retry_after=300,
+                        scope="student",
+                    )
+                # NEVER retry wrong passwords!
+                raise InvalidCredentialsError(err_msg)
+
+            return client
+
+        raise PortalUnavailableError(
+            "PSG Tech Studzone is unavailable right now during sign-in. Please try again shortly."
         )
-        if still_on_login:
-            err_msg = "Incorrect roll number or password."
-            m = re.search(r'"message"\s*:\s*"([^"]{1,160})"', r2.text)
-            if m:
-                err_msg = m.group(1)
-            if _THROTTLE_TEXT_RE.search(err_msg) or _THROTTLE_TEXT_RE.search(r2.text[:4096]):
-                raise PortalThrottledError(
-                    "The college portal temporarily restricted login for this account. Please wait before trying again.",
-                    retry_after=300,
-                    scope="student",
-                )
-            raise InvalidCredentialsError(err_msg)
-
-        return client
     except Exception:
         await client.aclose()
         raise
@@ -2058,165 +2975,157 @@ async def async_login_studzone2(
     portal_config: PortalConfig | None = None,
     connection_cap: PortalConnectionCap | None = None,
 ) -> httpx.AsyncClient:
-    """Single-attempt async login to studzone2 with its own isolated client. NEVER auto-retries."""
+    """Async login to studzone2 with its own isolated client. NEVER retries wrong passwords, CAPTCHAs, or 429s."""
     cfg = portal_config or PortalConfig()
     urls = cfg.urls()
     client = _new_async_http_client(cfg)
     try:
-        t0 = time.monotonic()
-        r1: httpx.Response | None = None
-        try:
-            async with _maybe_cap(connection_cap):
-                r1 = await client.get(urls["sz2_login"])
-            _log_portal_exchange(
+        stale_retried = False
+        max_transient_retries = cfg.max_retries
+        for attempt in range(max_transient_retries + 1):
+            r1 = await _async_get_login_page(
+                client,
                 "studzone2",
-                "login_get",
-                method="GET",
-                target_url=urls["sz2_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
+                urls["sz2_login"],
+                cfg=cfg,
+                connection_cap=connection_cap,
             )
-            _check_throttle_response(r1, context="studzone2")
-            if r1.status_code in (404, 410):
-                raise PortalChangedError(
-                    "PSG Tech Studzone2's login page URL appears to have changed."
+
+            if detect_active_captcha(r1.text):
+                raise CaptchaRequiredError(
+                    "A CAPTCHA challenge appeared on studzone2. Automatic login cannot proceed."
                 )
-            r1.raise_for_status()
-        except (PortalThrottledError, PortalConnectionCapError, PortalChangedError):
-            raise
-        except httpx.TimeoutException as exc:
-            _log_portal_exchange(
-                "studzone2",
-                "login_get",
-                method="GET",
-                target_url=urls["sz2_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
-                exc=exc,
-            )
-            raise PortalTimeoutError(
-                "PSG Tech Studzone2 timed out while loading the login page. Please try again in a moment."
-            ) from exc
-        except httpx.HTTPError as exc:
-            _log_portal_exchange(
-                "studzone2",
-                "login_get",
-                method="GET",
-                target_url=urls["sz2_login"],
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                resp=r1,
-                exc=exc,
-            )
-            raise PortalUnavailableError(
-                "PSG Tech Studzone2 appears to be down or unreachable right now. Please try again shortly."
-            ) from exc
 
-        if detect_active_captcha(r1.text):
-            raise CaptchaRequiredError(
-                "A CAPTCHA challenge appeared on studzone2. Automatic login cannot proceed."
+            soup = BeautifulSoup(r1.text, "lxml")
+            form = soup.find("form")
+            user_el = soup.find("input", {"name": "txtusercheck"})
+            pwd_el = soup.find("input", {"name": "txtpwdcheck"})
+            if not (form and user_el and pwd_el):
+                missing = [
+                    name
+                    for name, el in (("form", form), ("txtusercheck", user_el), ("txtpwdcheck", pwd_el))
+                    if el is None
+                ]
+                portal_logger.warning(
+                    "portal_form_changed portal=studzone2 url=%s missing_fields=%s",
+                    sanitize_portal_url_for_log(r1.url),
+                    missing,
+                )
+                raise PortalChangedError(
+                    "PSG Tech Studzone2's login page fields appear to have changed, so CampusOS could not sign in automatically."
+                )
+
+            payload = _extract_form_hidden_inputs(form, soup)
+            payload.update(
+                {
+                    "rdolst": "S",
+                    "txtusercheck": roll_number.strip().upper(),
+                    "txtpwdcheck": password,
+                    "abcd3": "Login",
+                }
             )
 
-        soup = BeautifulSoup(r1.text, "lxml")
-        form = soup.find("form")
-        user_el = soup.find("input", {"name": "txtusercheck"})
-        pwd_el = soup.find("input", {"name": "txtpwdcheck"})
-        if not (form and user_el and pwd_el):
-            missing = [
-                name
-                for name, el in (("form", form), ("txtusercheck", user_el), ("txtpwdcheck", pwd_el))
-                if el is None
-            ]
-            portal_logger.warning(
-                "portal_form_changed portal=studzone2 url=%s missing_fields=%s",
-                sanitize_portal_url_for_log(r1.url),
-                missing,
-            )
-            raise PortalChangedError(
-                "PSG Tech Studzone2's login page fields appear to have changed, so CampusOS could not sign in automatically."
-            )
+            r1_url = str(r1.url)
+            action = urljoin(r1_url, form.get("action") or "")
 
-        payload: dict[str, str] = {}
-        for hidden in soup.find_all("input", {"type": re.compile(r"^hidden$", re.I)}):
-            name = hidden.get("name")
-            if name:
-                payload[name] = hidden.get("value", "")
-        payload.update(
-            {
-                "rdolst": "S",
-                "txtusercheck": roll_number.strip().upper(),
-                "txtpwdcheck": password,
-                "abcd3": "Login",
-            }
+            if cfg.delay_seconds > 0:
+                await asyncio.sleep(cfg.delay_seconds)
+
+            t1 = time.monotonic()
+            r2: httpx.Response | None = None
+            try:
+                async with _maybe_cap(connection_cap):
+                    r2 = await client.post(action, data=payload)
+                _log_portal_exchange(
+                    "studzone2",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
+                )
+                _check_throttle_response(r2, context="studzone2 login")
+                if r2.status_code in (404, 410):
+                    raise PortalChangedError(
+                        "PSG Tech Studzone2's login submission endpoint appears to have changed."
+                    )
+                if detect_stale_aspnet_error(r2.text):
+                    if not stale_retried:
+                        stale_retried = True
+                        continue
+                    raise StaleAspNetFieldsError(
+                        "PSG Tech Studzone2 rejected stale ASP.NET ViewState fields. Please try signing in again."
+                    )
+                if r2.status_code in _RETRYABLE_HTTP_STATUSES:
+                    if attempt < max_transient_retries:
+                        await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                        continue
+                    raise PortalUnavailableError(
+                        "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly.",
+                        error_type="server_error",
+                    )
+                r2.raise_for_status()
+            except (
+                PortalThrottledError,
+                PortalConnectionCapError,
+                PortalChangedError,
+                StaleAspNetFieldsError,
+                PortalUnavailableError,
+            ):
+                raise
+            except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+                _log_portal_exchange(
+                    "studzone2",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
+                    exc=exc,
+                )
+                if attempt < max_transient_retries:
+                    await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+                if isinstance(exc, httpx.TimeoutException):
+                    raise PortalTimeoutError(
+                        "PSG Tech Studzone2 timed out during sign-in. Please try again in a moment."
+                    ) from exc
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
+                ) from exc
+            except httpx.HTTPError as exc:
+                _log_portal_exchange(
+                    "studzone2",
+                    "login_post",
+                    method="POST",
+                    target_url=action,
+                    elapsed_ms=(time.monotonic() - t1) * 1000.0,
+                    resp=r2,
+                    exc=exc,
+                )
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
+                ) from exc
+
+            if detect_active_captcha(r2.text):
+                raise CaptchaRequiredError("A CAPTCHA challenge appeared on studzone2.")
+
+            soup2 = BeautifulSoup(r2.text, "lxml")
+            if soup2.find("input", {"name": "txtpwdcheck"}):
+                if _THROTTLE_TEXT_RE.search(r2.text[:4096]):
+                    raise PortalThrottledError(
+                        "The college portal temporarily restricted login on studzone2. Please wait before trying again.",
+                        retry_after=300,
+                        scope="student",
+                    )
+                # NEVER retry wrong passwords!
+                raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
+
+            return client
+
+        raise PortalUnavailableError(
+            "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
         )
-
-        r1_url = str(r1.url)
-        action = urljoin(r1_url, form.get("action") or "")
-
-        if cfg.delay_seconds > 0:
-            await asyncio.sleep(cfg.delay_seconds)
-
-        t1 = time.monotonic()
-        r2: httpx.Response | None = None
-        try:
-            async with _maybe_cap(connection_cap):
-                r2 = await client.post(action, data=payload)
-            _log_portal_exchange(
-                "studzone2",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-            )
-            _check_throttle_response(r2, context="studzone2 login")
-            if r2.status_code in (404, 410):
-                raise PortalChangedError(
-                    "PSG Tech Studzone2's login submission endpoint appears to have changed."
-                )
-            r2.raise_for_status()
-        except (PortalThrottledError, PortalConnectionCapError, PortalChangedError):
-            raise
-        except httpx.TimeoutException as exc:
-            _log_portal_exchange(
-                "studzone2",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-                exc=exc,
-            )
-            raise PortalTimeoutError(
-                "PSG Tech Studzone2 timed out during sign-in. Please try again in a moment."
-            ) from exc
-        except httpx.HTTPError as exc:
-            _log_portal_exchange(
-                "studzone2",
-                "login_post",
-                method="POST",
-                target_url=action,
-                elapsed_ms=(time.monotonic() - t1) * 1000.0,
-                resp=r2,
-                exc=exc,
-            )
-            raise PortalUnavailableError(
-                "PSG Tech Studzone2 is unavailable right now during sign-in. Please try again shortly."
-            ) from exc
-
-        if detect_active_captcha(r2.text):
-            raise CaptchaRequiredError("A CAPTCHA challenge appeared on studzone2.")
-
-        soup2 = BeautifulSoup(r2.text, "lxml")
-        if soup2.find("input", {"name": "txtpwdcheck"}):
-            if _THROTTLE_TEXT_RE.search(r2.text[:4096]):
-                raise PortalThrottledError(
-                    "The college portal temporarily restricted login on studzone2. Please wait before trying again.",
-                    retry_after=300,
-                    scope="student",
-                )
-            raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
-
-        return client
     except Exception:
         await client.aclose()
         raise
@@ -2312,17 +3221,37 @@ async def _async_fetch_photo_candidate(
     req_headers = {"Referer": page_url, "Accept": IMAGE_ACCEPT_HEADER}
 
     for idx, getter in enumerate(attempts):
-        try:
-            pr = await getter(resolved_url, headers=req_headers)
-        except Exception:
-            photo_logger.warning(
-                "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
-                url_pattern,
-            )
-            return None
+        pr = None
+        for retry_idx in range(min(2, sessions.config.max_retries) + 1):
+            try:
+                pr = await getter(resolved_url, headers=req_headers)
+            except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+                if retry_idx < min(2, sessions.config.max_retries):
+                    await asyncio.sleep(_compute_retry_delay(retry_idx, sessions.config.retry_base_delay_seconds))
+                    continue
+                photo_logger.warning(
+                    "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
+                    url_pattern,
+                )
+                raise PortalUnavailableError("Photo fetch network error") from exc
+            except Exception as exc:
+                photo_logger.warning(
+                    "photo_fetch status=0 content_type=network_error size=0 url_pattern=%s",
+                    url_pattern,
+                )
+                raise PortalUnavailableError("Photo fetch error") from exc
 
+            st = int(getattr(pr, "status_code", 0) or 0)
+            if st in _RETRYABLE_HTTP_STATUSES and retry_idx < min(2, sessions.config.max_retries):
+                await asyncio.sleep(_compute_retry_delay(retry_idx, sessions.config.retry_base_delay_seconds))
+                continue
+            break
+
+        assert pr is not None
         raw_bytes = pr.content or b""
         status_code = int(getattr(pr, "status_code", 0) or 0)
+        if status_code >= 500 or status_code == 0:
+            raise PortalUnavailableError(f"Photo server error (HTTP {status_code})")
         if status_code == 200:
             validated = detect_image_content_type_and_bytes(raw_bytes)
             if validated is not None:
@@ -2356,27 +3285,74 @@ async def async_fetch_profile_and_photo(
     photo: tuple[bytes, str] | None = None
     sz1_page_url = sessions.url("sz1_profile")
     sz2_page_url = sessions.url("sz2_profile")
+    last_err_type: str | None = None
+    last_http_status = 0
+    photo_fetch_failed = False
 
     try:
         r1 = await sessions.get_sz1(sessions.url("sz1_profile"))
+        last_http_status = int(getattr(r1, "status_code", 200) or 200)
         sz1_page_url = str(getattr(r1, "url", "") or sessions.url("sz1_profile"))
         if _is_sz1_login_html(r1.text, sz1_page_url, sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        sz1_data, photo = parse_studzone_profile(r1.text)
-    except (PortalThrottledError, PortalSessionExpiredError):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken1 = detect_broken_html(r1.text)
+        if broken1 is not None:
+            last_err_type = broken1[0]
+            sz1_data = None
+        else:
+            parsed1, photo = parse_studzone_profile(r1.text)
+            if parsed1:
+                parsed_roll1 = (parsed1.get("fields") or {}).get("Roll No")
+                _assert_roll_matches(parsed_roll1, sessions.roll_number, page=sz1_page_url)
+                sz1_data = parsed1
+            elif _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("profile-card", "profile-info")
+            ):
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         sz1_data = None
 
     try:
         r2 = await sessions.get_sz2(sessions.url("sz2_profile"))
+        if not last_http_status:
+            last_http_status = int(getattr(r2, "status_code", 200) or 200)
         sz2_page_url = str(getattr(r2, "url", "") or sessions.url("sz2_profile"))
-        if _is_sz2_login_html(r2.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        sz2_data = parse_studzone2_profile(r2.text)
-    except (PortalThrottledError, PortalSessionExpiredError):
+        if _is_sz2_login_html(r2.text, sz2_page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken2 = detect_broken_html(r2.text)
+        if broken2 is not None:
+            if not last_err_type:
+                last_err_type = broken2[0]
+            sz2_data = None
+        else:
+            parsed2 = parse_studzone2_profile(r2.text)
+            parsed_roll2 = (parsed2.get("academic") or {}).get("Rollno")
+            _assert_roll_matches(parsed_roll2, sessions.roll_number, page=sz2_page_url)
+            if (
+                parsed2.get("academic")
+                or parsed2.get("guardianName")
+                or parsed2.get("contact")
+                or parsed2.get("photoCandidates")
+            ):
+                sz2_data = parsed2
+            elif _looks_like_changed_portal_html(
+                r2.text, portal="sz2", expected_markers=("itstud", "dlsacad", "imgstud")
+            ):
+                if not last_err_type:
+                    last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        err2, st2 = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err2
+        if st2 and not last_http_status:
+            last_http_status = st2
         sz2_data = None
 
     if photo is None and sz1_data:
@@ -2384,13 +3360,16 @@ async def async_fetch_profile_and_photo(
         if not sz1_candidates and sz1_data.get("photoSrc"):
             sz1_candidates = [sz1_data["photoSrc"]]
         for cand in sz1_candidates:
-            photo = await _async_fetch_photo_candidate(
-                sessions,
-                cand,
-                page_url=sz1_page_url,
-                portal_root=sessions.config.sz1_base.rstrip("/") + "/",
-                preferred_portal="sz1",
-            )
+            try:
+                photo = await _async_fetch_photo_candidate(
+                    sessions,
+                    cand,
+                    page_url=sz1_page_url,
+                    portal_root=sessions.config.sz1_base.rstrip("/") + "/",
+                    preferred_portal="sz1",
+                )
+            except Exception:
+                photo_fetch_failed = True
             if photo is not None:
                 break
 
@@ -2399,20 +3378,36 @@ async def async_fetch_profile_and_photo(
         if not sz2_candidates and sz2_data.get("photoSrc"):
             sz2_candidates = [sz2_data["photoSrc"]]
         for cand in sz2_candidates:
-            photo = await _async_fetch_photo_candidate(
-                sessions,
-                cand,
-                page_url=sz2_page_url,
-                portal_root=sessions.config.sz2_base.rstrip("/") + "/",
-                preferred_portal="sz2",
-            )
+            try:
+                photo = await _async_fetch_photo_candidate(
+                    sessions,
+                    cand,
+                    page_url=sz2_page_url,
+                    portal_root=sessions.config.sz2_base.rstrip("/") + "/",
+                    preferred_portal="sz2",
+                )
+            except Exception:
+                photo_fetch_failed = True
             if photo is not None:
                 break
 
     if sz1_data is None and sz2_data is None:
-        return make_result("error", None, "Unable to fetch profile from either portal."), None
+        return (
+            make_result(
+                "error",
+                None,
+                "Unable to fetch profile from either portal.",
+                error_type=last_err_type or "unknown",
+                http_status=last_http_status,
+            ),
+            None,
+        )
 
-    return merge_profiles(sessions.roll_number, sz1_data, sz2_data, has_photo=photo is not None), photo
+    merged = merge_profiles(sessions.roll_number, sz1_data, sz2_data, has_photo=photo is not None)
+    if photo_fetch_failed and isinstance(merged.get("data"), dict):
+        merged["data"]["photoFetchFailed"] = True
+    merged["httpStatus"] = last_http_status or 200
+    return merged, photo
 
 
 async def async_fetch_attendance(
@@ -2421,9 +3416,13 @@ async def async_fetch_attendance(
 ) -> dict[str, Any]:
     try:
         r1 = await sessions.get_sz1(sessions.url("sz1_attendance"))
+        http_status = int(getattr(r1, "status_code", 200) or 200)
         page_url = str(getattr(r1, "url", "") or sessions.url("sz1_attendance"))
         if _is_sz1_login_html(r1.text, page_url, sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(r1.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
 
         ajax_cfg = extract_attendance_ajax_config(r1.text)
         if ajax_cfg:
@@ -2432,9 +3431,14 @@ async def async_fetch_attendance(
             )
             if not ajax_url:
                 return make_result(
-                    "error", None, "Attendance AJAX endpoint pointed outside the trusted portal host."
+                    "error",
+                    None,
+                    "Attendance AJAX endpoint pointed outside the trusted portal host.",
+                    error_type="changed_html",
+                    http_status=http_status,
                 )
             page_size = 1000
+            anti_tok = _extract_page_antiforgery_token(r1.text)
             ajax_headers = {
                 "Referer": page_url,
                 "X-Requested-With": "XMLHttpRequest",
@@ -2442,12 +3446,12 @@ async def async_fetch_attendance(
             }
             for _attempt in range(2):
                 params = {"draw": "1", "start": "0", "length": str(page_size)}
+                if anti_tok and ajax_cfg.get("method") == "POST":
+                    params["__RequestVerificationToken"] = anti_tok
                 if ajax_cfg.get("method") == "POST":
-                    r_ajax = await sessions.post_sz1_readonly_raw(
+                    r_ajax = await sessions.post_sz1_readonly(
                         ajax_url, data=params, headers=ajax_headers
                     )
-                    _check_throttle_response(r_ajax, context="attendance ajax")
-                    r_ajax.raise_for_status()
                 else:
                     r_ajax = await sessions.get_sz1(
                         _append_query_params(ajax_url, params), headers=ajax_headers
@@ -2455,7 +3459,7 @@ async def async_fetch_attendance(
                 if _is_sz1_login_html(
                     r_ajax.text, str(getattr(r_ajax, "url", "") or ""), sessions.config.sz1_base
                 ):
-                    raise PortalSessionExpiredError("Studzone1 session expired.")
+                    raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
                 ajax_json = r_ajax.json()
                 total_records = _extract_ajax_records_total(ajax_json)
                 if total_records is not None and total_records > page_size:
@@ -2473,21 +3477,53 @@ async def async_fetch_attendance(
                 r1.text, course_name_map=course_name_map, fallback_roll=sessions.roll_number
             )
 
+        if isinstance(result.get("data"), dict):
+            _assert_roll_matches(
+                result["data"].get("rollNumber"),
+                sessions.roll_number,
+                page=page_url,
+            )
+
         if result["status"] == "not_published":
+            if _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("id=\"example\"", "course code", "student percentage")
+            ):
+                return make_result(
+                    "error",
+                    None,
+                    "Attendance page format appears to have changed.",
+                    error_type="changed_html",
+                    http_status=http_status,
+                )
             try:
                 r2 = await sessions.get_sz2(sessions.url("sz2_attendance"))
+                if _is_sz2_login_html(
+                    r2.text, str(getattr(r2, "url", "") or ""), sessions.config.sz2_base
+                ):
+                    raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
                 sz2_msg = parse_studzone2_attendance_status(r2.text)
                 if sz2_msg:
                     result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
-            except PortalThrottledError:
+            except (PortalThrottledError, PortalSessionExpiredError):
                 raise
             except Exception:
                 pass
+
+        if result.get("status") == "error" and not result.get("errorType"):
+            result["errorType"] = "partial_html"
+        result["httpStatus"] = http_status
         return result
-    except (PortalThrottledError, PortalSessionExpiredError):
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch attendance: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch attendance: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 async def async_verify_course_plan_pdf(
@@ -2536,33 +3572,82 @@ async def async_fetch_courses(
     sz2_current = None
     sz1_cp = None
     courseplan_check_error = False
+    last_err_type: str | None = None
+    last_http_status = 0
 
     try:
         html2 = course_selection_html
+        sz2_url = sessions.url("sz2_grades")
         if html2 is None:
             r2 = await sessions.get_sz2(sessions.url("sz2_grades"))
+            last_http_status = int(getattr(r2, "status_code", 200) or 200)
+            sz2_url = str(getattr(r2, "url", "") or sz2_url)
             html2 = r2.text
-        sz2_current = parse_course_selection_current(html2)
-    except PortalThrottledError:
+        if _is_sz2_login_html(html2, sz2_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken2 = detect_broken_html(html2)
+        if broken2 is not None:
+            last_err_type = broken2[0]
+            sz2_current = None
+        else:
+            parsed2 = parse_course_selection_current(html2)
+            if parsed2.get("courses") or not _looks_like_changed_portal_html(
+                html2, portal="sz2", expected_markers=("prettydatagrid3", "pdgcourse", "course")
+            ):
+                sz2_current = parsed2
+            else:
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         sz2_current = None
 
     try:
         r1 = await sessions.get_sz1(sessions.url("sz1_courseplan"))
-        if _is_sz1_login_html(r1.text, str(getattr(r1, "url", "") or ""), sessions.config.sz1_base):
+        if not last_http_status:
+            last_http_status = int(getattr(r1, "status_code", 200) or 200)
+        sz1_url = str(getattr(r1, "url", "") or sessions.url("sz1_courseplan"))
+        if _is_sz1_login_html(r1.text, sz1_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken1 = detect_broken_html(r1.text)
+        if broken1 is not None:
+            if not last_err_type:
+                last_err_type = broken1[0]
             sz1_cp = None
             courseplan_check_error = True
         else:
-            sz1_cp = parse_courseplan_courses(r1.text)
-    except PortalThrottledError:
+            parsed1 = parse_courseplan_courses(r1.text)
+            if parsed1 or not _looks_like_changed_portal_html(
+                r1.text, portal="sz1", expected_markers=("courseplan", "coursecode")
+            ):
+                sz1_cp = parsed1
+            else:
+                if not last_err_type:
+                    last_err_type = "changed_html"
+                sz1_cp = None
+                courseplan_check_error = True
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
-    except Exception:
+    except Exception as exc:
+        err1, st1 = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err1
+        if st1 and not last_http_status:
+            last_http_status = st1
         sz1_cp = None
         courseplan_check_error = True
 
     if sz2_current is None and sz1_cp is None:
-        return make_result("error", None, "Failed to fetch enrolled courses.")
+        return make_result(
+            "error",
+            None,
+            "Failed to fetch enrolled courses.",
+            error_type=last_err_type or "unknown",
+            http_status=last_http_status,
+        )
 
     pdf_statuses: dict[str, str] = {}
     if sz1_cp is not None:
@@ -2587,12 +3672,14 @@ async def async_fetch_courses(
                 form_data=form_data,
             )
 
-    return merge_courses(
+    merged = merge_courses(
         sz2_current,
         sz1_cp,
         pdf_statuses=pdf_statuses,
         courseplan_check_error=courseplan_check_error,
     )
+    merged["httpStatus"] = last_http_status or 200
+    return merged
 
 
 async def async_fetch_timetable(
@@ -2601,13 +3688,37 @@ async def async_fetch_timetable(
 ) -> dict[str, Any]:
     try:
         resp = await sessions.get_sz1(sessions.url("sz1_timetable"))
-        if _is_sz1_login_html(resp.text, str(getattr(resp, "url", "") or ""), sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        return parse_weekly_timetable(resp.text, credits_by_code=credits_by_code)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = str(getattr(resp, "url", "") or sessions.url("sz1_timetable"))
+        if _is_sz1_login_html(resp.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_weekly_timetable(resp.text, credits_by_code=credits_by_code)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz1", expected_markers=("timetable-table", "time table")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch timetable: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 async def async_fetch_internal_marks(
@@ -2618,72 +3729,171 @@ async def async_fetch_internal_marks(
 ) -> dict[str, Any]:
     try:
         r_reg = await sessions.get_sz1(sessions.url("sz1_ca_marks"))
-        if _is_sz1_login_html(r_reg.text, str(getattr(r_reg, "url", "") or ""), sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
+        http_status = int(getattr(r_reg, "status_code", 200) or 200)
+        page_url = str(getattr(r_reg, "url", "") or sessions.url("sz1_ca_marks"))
+        if _is_sz1_login_html(r_reg.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(r_reg.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
         reg = parse_ca_marks(
             r_reg.text,
             semester_label=semester_label,
             ca_pattern=ca_pattern,
             term_key=term_key,
         )
+        if reg["status"] == "not_published" and _looks_like_changed_portal_html(
+            r_reg.text, portal="sz1", expected_markers=("camarks", "assessment marks", "course code", "no-data-ca")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Internal marks page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch internal marks: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch internal marks: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
     oe = None
     try:
         r_oe = await sessions.get_sz1(sessions.url("sz1_ca_marks_oe"))
-        oe = parse_ca_marks(
-            r_oe.text,
-            semester_label=semester_label,
-            ca_pattern=ca_pattern,
-            term_key=term_key,
-        )
-    except PortalThrottledError:
+        if _is_sz1_login_html(
+            r_oe.text, str(getattr(r_oe, "url", "") or ""), sessions.config.sz1_base
+        ):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        if detect_broken_html(r_oe.text) is None:
+            oe = parse_ca_marks(
+                r_oe.text,
+                semester_label=semester_label,
+                ca_pattern=ca_pattern,
+                term_key=term_key,
+            )
+    except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception:
         oe = None
 
-    return merge_ca_marks(reg, oe)
+    merged = merge_ca_marks(reg, oe)
+    merged["httpStatus"] = http_status
+    return merged
 
 
 async def async_fetch_ca_timetable(sessions: AsyncPortalSessions) -> dict[str, Any]:
     try:
         resp = await sessions.get_sz1(sessions.url("sz1_ca_timetable"))
-        if _is_sz1_login_html(resp.text, str(getattr(resp, "url", "") or ""), sessions.config.sz1_base):
-            raise PortalSessionExpiredError("Studzone1 session expired.")
-        return parse_ca_test_timetable(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = str(getattr(resp, "url", "") or sessions.url("sz1_ca_timetable"))
+        if _is_sz1_login_html(resp.text, page_url, sessions.config.sz1_base):
+            raise PortalSessionExpiredError("Studzone1 session expired.", portal="sz1")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_ca_test_timetable(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz1", expected_markers=("test-card", "ca test", "timetable", "no-data")
+        ):
+            return make_result(
+                "error",
+                None,
+                "CA test timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch CA timetable: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch CA timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 async def async_fetch_exam_timetable(sessions: AsyncPortalSessions) -> dict[str, Any]:
     try:
         resp = await sessions.get_sz2(sessions.url("sz2_exam_timetable"))
-        if _is_sz2_login_html(resp.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        return parse_semester_exam_timetable(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = str(getattr(resp, "url", "") or sessions.url("sz2_exam_timetable"))
+        if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_semester_exam_timetable(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz2", expected_markers=("dgresult", "lblexamname", "exam")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Exam timetable page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
+        err_type, st = _classify_fetch_exc(exc)
         return make_result(
-            "error", None, f"Failed to fetch semester exam timetable: {type(exc).__name__}"
+            "error",
+            None,
+            f"Failed to fetch semester exam timetable: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
         )
 
 
 async def async_fetch_seating(sessions: AsyncPortalSessions) -> dict[str, Any]:
     try:
         resp = await sessions.get_sz2(sessions.url("sz2_seating"))
-        if _is_sz2_login_html(resp.text):
-            raise PortalSessionExpiredError("Studzone2 session expired.")
-        return parse_exam_seating(resp.text)
+        http_status = int(getattr(resp, "status_code", 200) or 200)
+        page_url = str(getattr(resp, "url", "") or sessions.url("sz2_seating"))
+        if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken = detect_broken_html(resp.text)
+        if broken is not None:
+            return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+        parsed = parse_exam_seating(resp.text)
+        if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
+            resp.text, portal="sz2", expected_markers=("seating", "epswfseating", "hall", "instructions")
+        ):
+            return make_result(
+                "error",
+                None,
+                "Exam seating page format appears to have changed.",
+                error_type="changed_html",
+                http_status=http_status,
+            )
+        parsed["httpStatus"] = http_status
+        return parsed
     except (PortalThrottledError, PortalSessionExpiredError):
         raise
     except Exception as exc:
-        return make_result("error", None, f"Failed to fetch seating: {type(exc).__name__}")
+        err_type, st = _classify_fetch_exc(exc)
+        return make_result(
+            "error",
+            None,
+            f"Failed to fetch seating: {type(exc).__name__}",
+            error_type=err_type,
+            http_status=st,
+        )
 
 
 async def async_fetch_grades(
@@ -2693,31 +3903,87 @@ async def async_fetch_grades(
     cs_parsed = None
     prov_parsed = None
     raw_cs_html = course_selection_html
+    last_err_type: str | None = None
+    last_http_status = 0
 
     try:
+        cs_url = sessions.url("sz2_grades")
         if raw_cs_html is None:
             r_cs = await sessions.get_sz2(sessions.url("sz2_grades"))
-            if _is_sz2_login_html(r_cs.text):
-                raise PortalSessionExpiredError("Studzone2 session expired.")
+            last_http_status = int(getattr(r_cs, "status_code", 200) or 200)
+            cs_url = str(getattr(r_cs, "url", "") or cs_url)
+            if _is_sz2_login_html(r_cs.text, cs_url, sessions.config.sz2_base):
+                raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
             raw_cs_html = r_cs.text
-        cs_parsed = parse_course_selection_grades(raw_cs_html, fallback_roll=sessions.roll_number)
-    except (PortalThrottledError, PortalSessionExpiredError):
+        broken_cs = detect_broken_html(raw_cs_html)
+        if broken_cs is not None:
+            last_err_type = broken_cs[0]
+            cs_parsed = None
+        else:
+            parsed_cs = parse_course_selection_grades(raw_cs_html, fallback_roll=sessions.roll_number)
+            _assert_roll_matches(parsed_cs.get("rollNumber"), sessions.roll_number, page=cs_url)
+            if parsed_cs.get("semesters") or not _looks_like_changed_portal_html(
+                raw_cs_html, portal="sz2", expected_markers=("pdgcourse", "prettydatagrid3", "course")
+            ):
+                cs_parsed = parsed_cs
+            else:
+                last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        last_err_type, st = _classify_fetch_exc(exc)
+        if st:
+            last_http_status = st
         cs_parsed = None
 
     try:
         r_prov = await sessions.get_sz2(sessions.url("sz2_exam_result"))
-        prov_parsed = parse_provisional_exam_result(r_prov.text)
-    except PortalThrottledError:
+        if not last_http_status:
+            last_http_status = int(getattr(r_prov, "status_code", 200) or 200)
+        prov_url = str(getattr(r_prov, "url", "") or sessions.url("sz2_exam_result"))
+        if _is_sz2_login_html(r_prov.text, prov_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        broken_p = detect_broken_html(r_prov.text)
+        if broken_p is not None:
+            if not last_err_type:
+                last_err_type = broken_p[0]
+            prov_parsed = None
+        else:
+            parsed_p = parse_provisional_exam_result(r_prov.text)
+            if parsed_p.get("rollNumber"):
+                _assert_roll_matches(parsed_p.get("rollNumber"), sessions.roll_number, page=prov_url)
+            if parsed_p.get("semesters") or not _looks_like_changed_portal_html(
+                r_prov.text, portal="sz2", expected_markers=("dgresult", "result")
+            ):
+                prov_parsed = parsed_p
+            else:
+                if not last_err_type:
+                    last_err_type = "changed_html"
+    except (PortalThrottledError, PortalSessionExpiredError, PortalIdentityMismatchError):
         raise
-    except Exception:
+    except Exception as exc:
+        err_p, st_p = _classify_fetch_exc(exc)
+        if not last_err_type:
+            last_err_type = err_p
+        if st_p and not last_http_status:
+            last_http_status = st_p
         prov_parsed = None
 
     if cs_parsed is None and prov_parsed is None:
-        return make_result("error", None, "Failed to fetch semester grades."), raw_cs_html
+        return (
+            make_result(
+                "error",
+                None,
+                "Failed to fetch semester grades.",
+                error_type=last_err_type or "unknown",
+                http_status=last_http_status,
+            ),
+            raw_cs_html,
+        )
 
-    return merge_semester_grades(cs_parsed, prov_parsed, fallback_roll=sessions.roll_number), raw_cs_html
+    merged = merge_semester_grades(cs_parsed, prov_parsed, fallback_roll=sessions.roll_number)
+    merged["httpStatus"] = last_http_status or 200
+    return merged, raw_cs_html
 
 
 async def async_fetch_holidays(
@@ -2729,24 +3995,88 @@ async def async_fetch_holidays(
     connection_cap: PortalConnectionCap | None = None,
 ) -> dict[str, Any]:
     cfg = portal_config or PortalConfig()
+    url = cfg.urls()["academic_schedule"]
+    max_retries = cfg.max_retries
+    last_err_type = "connection_error"
+    last_status = 0
     client = _new_async_http_client(cfg)
     try:
-        async with _maybe_cap(connection_cap):
-            resp = await client.get(cfg.urls()["academic_schedule"])
-        resp.raise_for_status()
-        calendars = resp.json()
-        if isinstance(calendars, list):
-            return parse_academic_schedule(
-                calendars,
-                semester_number=semester_number,
-                programme=programme,
-                configured_last_working_day=configured_last_working_day,
-            )
-    except Exception:
-        pass
+        for attempt in range(max_retries + 1):
+            t0 = time.monotonic()
+            resp: httpx.Response | None = None
+            try:
+                async with _maybe_cap(connection_cap):
+                    resp = await client.get(url)
+                _log_portal_exchange(
+                    "academic_schedule",
+                    f"attempt_{attempt}",
+                    method="GET",
+                    target_url=url,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    resp=resp,
+                )
+                last_status = int(getattr(resp, "status_code", 0) or 0)
+                _check_throttle_response(resp, context="academic schedule")
+                if last_status in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                    await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+                resp.raise_for_status()
+                calendars = resp.json()
+                if not isinstance(calendars, list):
+                    return make_result(
+                        "error",
+                        None,
+                        "Academic schedule returned an unexpected response format.",
+                        error_type="changed_html",
+                        http_status=last_status,
+                    )
+                parsed = parse_academic_schedule(
+                    calendars,
+                    semester_number=semester_number,
+                    programme=programme,
+                    configured_last_working_day=configured_last_working_day,
+                )
+                parsed["httpStatus"] = last_status or 200
+                return parsed
+            except (PortalThrottledError, PortalConnectionCapError):
+                raise
+            except _ASYNC_RETRYABLE_EXCEPTIONS as exc:
+                _log_portal_exchange(
+                    "academic_schedule",
+                    f"attempt_{attempt}",
+                    method="GET",
+                    target_url=url,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    resp=resp,
+                    exc=exc,
+                )
+                last_err_type, _ = _classify_fetch_exc(exc)
+                if attempt < max_retries:
+                    await asyncio.sleep(_compute_retry_delay(attempt, cfg.retry_base_delay_seconds))
+                    continue
+            except ValueError:
+                return make_result(
+                    "error",
+                    None,
+                    "Academic schedule returned malformed JSON.",
+                    error_type="partial_html",
+                    http_status=last_status,
+                )
+            except Exception as exc:
+                last_err_type, st = _classify_fetch_exc(exc)
+                if st:
+                    last_status = st
+                break
     finally:
         await client.aclose()
-    return build_calendar_metadata(configured_last_working_day=configured_last_working_day)
+
+    return make_result(
+        "error",
+        None,
+        "Academic schedule could not be loaded from the portal.",
+        error_type=last_err_type,
+        http_status=last_status,
+    )
 
 
 async def async_fetch_course_plan_pdf(

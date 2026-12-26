@@ -121,9 +121,8 @@ class PortalSessionStore:
                 self._mem.pop((norm_roll, token_hash), None)
                 return None
             self._mem[(norm_roll, token_hash)] = (sess, now + self._ttl)
-            if isinstance(sess, AsyncPortalSessions):
-                return sess
-            # Convert sync session cookies into isolated async session if real cookies exist
+            # Always clone real cookies into a fresh isolated AsyncPortalSessions so callers
+            # closing their client never close or share cookies with another request/student.
             c = sess.export_cookies()
             if c.get("sz1") or c.get("sz2"):
                 return AsyncPortalSessions.from_serialized_cookies(
@@ -132,6 +131,8 @@ class PortalSessionStore:
                     portal_config=portal_config,
                     connection_cap=connection_cap,
                 )
+            if isinstance(sess, AsyncPortalSessions):
+                return sess
             return None
 
     def get(

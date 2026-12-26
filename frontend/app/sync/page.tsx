@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,16 +9,40 @@ import {
   Clock3,
   Database,
   Loader2,
+  LogIn,
   RefreshCw,
   ShieldCheck,
+  WifiOff,
+  XCircle,
 } from "lucide-react";
-import { getSyncContent, getSyncStreamUrl, retrySyncStep } from "~/services";
-import type { SyncCompletePayload, SyncContentResponse, SyncStepInfo } from "~/types";
+import {
+  ApiError,
+  getSyncContent,
+  getSyncStatus,
+  getSyncStreamUrl,
+  retrySyncStep,
+} from "~/services";
+import {
+  deriveSyncOutcome,
+  formatDatasetSyncTimeIst,
+  formatSyncOutcomeLabel,
+  getFailedStepKeys,
+} from "~/lib/sync-status";
+import type {
+  SyncCompletePayload,
+  SyncContentResponse,
+  SyncOutcome,
+  SyncStatusResponse,
+  SyncStepInfo,
+} from "~/types";
 import { AmbientBackground } from "@/components/ui/AmbientBackground";
 import GradientText from "@/components/reactbits/GradientText";
+import { ReauthModal } from "@/components/ui/ReauthModal";
 import { SyncWaitZone } from "@/components/sync/SyncWaitZone";
 import { useAuth } from "@/context/AuthContext";
 import { usePreferences } from "@/context/PreferencesContext";
+
+const ACTIVE_RUN_STORAGE_KEY = "campusos_active_sync_run_id";
 
 const INITIAL_STEPS: SyncStepInfo[] = [
   { key: "profile", label: "Profile & Photo", state: "pending" },
@@ -33,34 +57,51 @@ const INITIAL_STEPS: SyncStepInfo[] = [
   { key: "holidays", label: "Academic Schedule & Holidays", state: "pending" },
 ];
 
-function formatLastSyncedIst(iso: string | null | undefined): string {
-  if (!iso) return "";
+function saveActiveRunId(runId: string | null | undefined): void {
+  if (typeof window === "undefined") return;
   try {
-    return new Date(iso).toLocaleString("en-IN", {
-      timeZone: "Asia/Kolkata",
-      day: "numeric",
-      month: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    if (runId) {
+      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, runId);
+    } else {
+      window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+    }
   } catch {
-    return iso;
+    // Ignore storage errors
   }
 }
 
-export default function SyncPage() {
+function readActiveRunId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function SyncPageInner() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { session, loading: authLoading, refreshSession, bumpDataVersion } = useAuth();
   const { tokens } = usePreferences();
 
   const [steps, setSteps] = useState<SyncStepInfo[]>(INITIAL_STEPS);
   const [complete, setComplete] = useState<SyncCompletePayload | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [reauthRequired, setReauthRequired] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
   const [throttleWait, setThrottleWait] = useState<number>(0);
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [syncContent, setSyncContent] = useState<SyncContentResponse | null>(null);
   const [profileDeptName, setProfileDeptName] = useState<string | null>(null);
+
   const esRef = useRef<EventSource | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const initializedRef = useRef<boolean>(false);
 
   const profileStep = useMemo(() => steps.find((s) => s.key === "profile"), [steps]);
   const profileReady =
@@ -72,6 +113,15 @@ export default function SyncPage() {
   const isThrottled = throttleWait > 0;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      esRef.current?.close();
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isThrottled) return;
     const id = window.setInterval(() => {
       setThrottleWait((prev) => (prev <= 1 ? 0 : prev - 1));
@@ -79,108 +129,319 @@ export default function SyncPage() {
     return () => window.clearInterval(id);
   }, [isThrottled]);
 
-  const startStream = useCallback(() => {
-    esRef.current?.close();
-    setStreamError(null);
-    setComplete(null);
-    setThrottleWait(0);
-    setSyncContent(null);
-    setProfileDeptName(null);
-    setSteps(INITIAL_STEPS);
-
-    const es = new EventSource(getSyncStreamUrl(), { withCredentials: true });
-    esRef.current = es;
-
-    es.addEventListener("sync_init", (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as {
-          steps: Array<{ key: string; label: string }>;
-        };
-        if (Array.isArray(data.steps) && data.steps.length > 0) {
-          setSteps(data.steps.map((s) => ({ key: s.key, label: s.label, state: "pending" })));
-        }
-      } catch {
-        // Ignore malformed init
+  const applyStatusSnapshot = useCallback(
+    (snap: SyncStatusResponse) => {
+      if (Array.isArray(snap.datasets) && snap.datasets.length > 0) {
+        setSteps(snap.datasets);
       }
-    });
-
-    es.addEventListener("step_update", (ev) => {
-      try {
-        const update = JSON.parse((ev as MessageEvent).data) as SyncStepInfo;
-        if (update.key === "profile" && update.departmentName) {
-          setProfileDeptName(update.departmentName);
-        }
-        setSteps((prev) =>
-          prev.map((s) =>
-            s.key === update.key
-              ? {
-                  ...s,
-                  label: update.label || s.label,
-                  state: update.state,
-                  status: update.status,
-                  message: update.message,
-                  departmentCode: update.departmentCode ?? s.departmentCode,
-                  departmentName: update.departmentName ?? s.departmentName,
-                }
-              : s
-          )
-        );
-      } catch {
-        // Ignore
+      if (snap.portalThrottledForSeconds > 0) {
+        setThrottleWait(snap.portalThrottledForSeconds);
       }
-    });
-
-    es.addEventListener("sync_complete", (ev) => {
-      try {
-        const payload = JSON.parse((ev as MessageEvent).data) as SyncCompletePayload;
-        setComplete(payload);
+      setReauthRequired(Boolean(snap.reauthRequired));
+      if (!snap.isRunning && snap.overallStatus !== "idle") {
+        const outcome: SyncOutcome =
+          snap.overallStatus === "success" ||
+          snap.overallStatus === "partly_synced" ||
+          snap.overallStatus === "failed"
+            ? snap.overallStatus
+            : deriveSyncOutcome(snap.datasets) === "success"
+              ? "success"
+              : deriveSyncOutcome(snap.datasets) === "failed"
+                ? "failed"
+                : "partly_synced";
+        setComplete({
+          runId: snap.runId,
+          mode: snap.mode,
+          syncOutcome: outcome,
+          lastSyncedAt: snap.lastSyncedAt,
+          completedCount: snap.completedCount,
+          totalCount: snap.totalCount,
+          failedSteps: snap.failedSteps,
+          reauthRequired: snap.reauthRequired,
+          errorCode: snap.errorCode,
+          errorMessage: snap.errorMessage,
+          prunedSimulationsCount: snap.prunedSimulationsCount,
+          datasets: snap.datasets,
+        });
+        if (snap.errorMessage && outcome !== "success") {
+          setStreamError(snap.errorMessage);
+        }
+        saveActiveRunId(null);
         bumpDataVersion();
         void refreshSession();
-      } catch {
-        // Ignore
-      } finally {
-        es.close();
       }
-    });
+    },
+    [bumpDataVersion, refreshSession]
+  );
 
-    es.addEventListener("sync_error", (ev) => {
-      es.close();
-      try {
-        const err = JSON.parse((ev as MessageEvent).data) as {
-          code?: string;
-          message?: string;
-          retryAfter?: number;
-        };
-        if (err?.retryAfter && err.retryAfter > 0) {
-          setThrottleWait(err.retryAfter);
+  const startStream = useCallback(
+    (options?: {
+      mode?: "full" | "retry_failed" | "attach";
+      runId?: string | null;
+      steps?: string[];
+      preserveExistingSteps?: boolean;
+    }) => {
+      const mode = options?.mode ?? "full";
+      esRef.current?.close();
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      reconnectAttemptRef.current = 0;
+      setReconnecting(false);
+      setStreamError(null);
+      setReauthRequired(false);
+      setComplete(null);
+      if (mode === "full" && !options?.preserveExistingSteps) {
+        setSyncContent(null);
+        setProfileDeptName(null);
+        setSteps((prev) =>
+          INITIAL_STEPS.map((base) => {
+            const old = prev.find((p) => p.key === base.key);
+            return {
+              ...base,
+              lastSyncedAt: old?.lastSyncedAt ?? null,
+            };
+          })
+        );
+      } else if (mode === "retry_failed") {
+        const targetSet = new Set(options?.steps ?? []);
+        setSteps((prev) =>
+          prev.map((s) =>
+            targetSet.size === 0
+              ? s.state === "error"
+                ? { ...s, state: "pending", message: null, errorType: null }
+                : s
+              : targetSet.has(s.key)
+                ? { ...s, state: "pending", message: null, errorType: null }
+                : s
+          )
+        );
+      }
+
+      const url = getSyncStreamUrl({
+        mode,
+        runId: options?.runId,
+        steps: options?.steps,
+      });
+      const es = new EventSource(url, { withCredentials: true });
+      esRef.current = es;
+      let receivedTerminalEvent = false;
+
+      es.addEventListener("sync_init", (ev) => {
+        setReconnecting(false);
+        reconnectAttemptRef.current = 0;
+        try {
+          const data = JSON.parse((ev as MessageEvent).data) as {
+            runId?: string | null;
+            steps: SyncStepInfo[];
+          };
+          if (data.runId) {
+            activeRunIdRef.current = data.runId;
+            saveActiveRunId(data.runId);
+          }
+          if (Array.isArray(data.steps) && data.steps.length > 0) {
+            setSteps((prev) =>
+              data.steps.map((s) => {
+                const old = prev.find((p) => p.key === s.key);
+                return {
+                  key: s.key,
+                  label: s.label,
+                  state: s.state || "pending",
+                  status: s.status ?? null,
+                  message: s.message ?? null,
+                  errorType: s.errorType ?? null,
+                  lastSyncedAt: s.lastSyncedAt ?? old?.lastSyncedAt ?? null,
+                  preservedCached: s.preservedCached,
+                };
+              })
+            );
+          }
+        } catch {
+          // Ignore malformed init
         }
-        setStreamError(
-          err?.message ||
-            "The college portal is slow or unavailable right now. Your cached data remains available."
-        );
-      } catch {
-        setStreamError(
-          "The college portal is slow or unavailable right now. Your cached data remains available."
-        );
-      }
-    });
+      });
 
-    es.onerror = () => {
-      es.close();
-      setComplete((curr) => {
-        if (!curr) {
-          setStreamError((prev) =>
-            prev ||
-            "Unable to reach the live portal right now. If you have synced before, you can view your cached dashboard below."
+      es.addEventListener("step_update", (ev) => {
+        setReconnecting(false);
+        try {
+          const update = JSON.parse((ev as MessageEvent).data) as SyncStepInfo & {
+            runId?: string | null;
+          };
+          if (update.runId) {
+            activeRunIdRef.current = update.runId;
+            saveActiveRunId(update.runId);
+          }
+          if (update.key === "profile" && update.departmentName) {
+            setProfileDeptName(update.departmentName);
+          }
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.key === update.key
+                ? {
+                    ...s,
+                    label: update.label || s.label,
+                    state: update.state,
+                    status: update.status,
+                    message: update.message,
+                    errorType: update.errorType ?? null,
+                    lastSyncedAt: update.lastSyncedAt ?? s.lastSyncedAt ?? null,
+                    preservedCached: update.preservedCached ?? false,
+                    elapsedMs: update.elapsedMs ?? s.elapsedMs,
+                    rowsParsed: update.rowsParsed ?? s.rowsParsed,
+                    departmentCode: update.departmentCode ?? s.departmentCode,
+                    departmentName: update.departmentName ?? s.departmentName,
+                  }
+                : s
+            )
+          );
+        } catch {
+          // Ignore
+        }
+      });
+
+      es.addEventListener("sync_complete", (ev) => {
+        receivedTerminalEvent = true;
+        setReconnecting(false);
+        try {
+          const payload = JSON.parse((ev as MessageEvent).data) as SyncCompletePayload;
+          if (Array.isArray(payload.datasets) && payload.datasets.length > 0) {
+            setSteps(payload.datasets);
+          }
+          setComplete(payload);
+          if (payload.reauthRequired || payload.errorCode === "reauth_required") {
+            setReauthRequired(true);
+          }
+          if (payload.retryAfter && payload.retryAfter > 0) {
+            setThrottleWait(payload.retryAfter);
+          }
+          if (payload.errorMessage && payload.syncOutcome !== "success") {
+            setStreamError(payload.errorMessage);
+          }
+          activeRunIdRef.current = null;
+          saveActiveRunId(null);
+          bumpDataVersion();
+          void refreshSession();
+        } catch {
+          // Ignore
+        } finally {
+          es.close();
+        }
+      });
+
+      es.addEventListener("sync_error", (ev) => {
+        receivedTerminalEvent = true;
+        setReconnecting(false);
+        es.close();
+        try {
+          const err = JSON.parse((ev as MessageEvent).data) as {
+            code?: string;
+            message?: string;
+            retryAfter?: number;
+          };
+          if (err?.retryAfter && err.retryAfter > 0) {
+            setThrottleWait(err.retryAfter);
+          }
+          if (err?.code === "reauth_required") {
+            setReauthRequired(true);
+            setReauthOpen(true);
+          }
+          setStreamError(
+            err?.message ||
+              "The college portal is slow or unavailable right now. Your cached data remains available."
+          );
+        } catch {
+          setStreamError(
+            "The college portal is slow or unavailable right now. Your cached data remains available."
           );
         }
-        return curr;
+        activeRunIdRef.current = null;
+        saveActiveRunId(null);
       });
-    };
-  }, [bumpDataVersion, refreshSession]);
 
+      es.onerror = () => {
+        es.close();
+        if (receivedTerminalEvent || !mountedRef.current) return;
+
+        // The backend sync continues even if the browser/proxy drops SSE.
+        // Reconnect by polling /api/sync/status and re-attaching to the active runId.
+        const attempt = reconnectAttemptRef.current + 1;
+        reconnectAttemptRef.current = attempt;
+
+        if (attempt > 6) {
+          setReconnecting(false);
+          setStreamError(
+            "Connection to sync progress was lost. Your sync may still finish in the background — click Reconnect or Retry below."
+          );
+          return;
+        }
+
+        setReconnecting(true);
+        const delayMs = Math.min(6000, attempt * 1000);
+        reconnectTimerRef.current = setTimeout(() => {
+          if (!mountedRef.current) return;
+          getSyncStatus()
+            .then((snap) => {
+              if (!mountedRef.current) return;
+              if (snap.isRunning) {
+                if (Array.isArray(snap.datasets) && snap.datasets.length > 0) {
+                  setSteps(snap.datasets);
+                }
+                const targetRunId = snap.runId || activeRunIdRef.current;
+                startStream({
+                  mode: "attach",
+                  runId: targetRunId,
+                  preserveExistingSteps: true,
+                });
+                return;
+              }
+              setReconnecting(false);
+              if (snap.reauthRequired && snap.overallStatus === "idle") {
+                setReauthRequired(true);
+                setReauthOpen(true);
+                setStreamError(
+                  "Your portal session expired. Sign in again to refresh live data."
+                );
+                return;
+              }
+              if (snap.overallStatus !== "idle") {
+                applyStatusSnapshot(snap);
+              } else {
+                // Stream failed before starting (e.g. 401 reauth_required or 429 throttle)
+                if (snap.portalThrottledForSeconds > 0) {
+                  setThrottleWait(snap.portalThrottledForSeconds);
+                  setStreamError(
+                    snap.portalThrottleReason ||
+                      `The college portal is busy. Please wait ${snap.portalThrottledForSeconds}s.`
+                  );
+                } else {
+                  setReauthRequired(true);
+                  setStreamError(
+                    "Your portal session expired or could not be reached. Sign in again or retry below."
+                  );
+                }
+              }
+            })
+            .catch((err) => {
+              if (!mountedRef.current) return;
+              if (err instanceof ApiError && err.status === 401) {
+                setReconnecting(false);
+                setReauthRequired(true);
+                setReauthOpen(true);
+                return;
+              }
+              // Keep trying on transient network drop
+              es.onerror?.(new Event("error"));
+            });
+        }, delayMs);
+      };
+    },
+    [applyStatusSnapshot, bumpDataVersion, refreshSession]
+  );
+
+  // Initial load: reconnect if a sync is already running, otherwise follow requested mode
   useEffect(() => {
-    if (authLoading) return;
+    if (authLoading || initializedRef.current) return;
     if (!session?.authenticated) {
       router.replace("/");
       return;
@@ -189,11 +450,62 @@ export default function SyncPage() {
       router.replace("/dashboard");
       return;
     }
-    startStream();
-    return () => {
-      esRef.current?.close();
-    };
-  }, [authLoading, session?.authenticated, session?.isDemo, router, startStream]);
+    initializedRef.current = true;
+
+    const requestedMode = searchParams.get("mode");
+    const savedRunId = readActiveRunId();
+
+    getSyncStatus()
+      .then((snap) => {
+        if (!mountedRef.current) return;
+        if (Array.isArray(snap.datasets) && snap.datasets.length > 0) {
+          setSteps(snap.datasets);
+        }
+        if (snap.isRunning) {
+          startStream({
+            mode: "attach",
+            runId: snap.runId || savedRunId,
+            preserveExistingSteps: true,
+          });
+          return;
+        }
+        if (requestedMode === "attach") {
+          if (snap.overallStatus !== "idle") {
+            applyStatusSnapshot(snap);
+          } else {
+            startStream({ mode: "full", preserveExistingSteps: true });
+          }
+          return;
+        }
+        if (requestedMode === "retry_failed") {
+          if (snap.failedSteps.length > 0) {
+            startStream({
+              mode: "retry_failed",
+              steps: snap.failedSteps,
+              preserveExistingSteps: true,
+            });
+          } else if (snap.overallStatus !== "idle") {
+            applyStatusSnapshot(snap);
+          } else {
+            startStream({ mode: "full", preserveExistingSteps: true });
+          }
+          return;
+        }
+        startStream({ mode: "full", preserveExistingSteps: true });
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        startStream({ mode: "full" });
+      });
+  }, [
+    authLoading,
+    session?.authenticated,
+    session?.isDemo,
+    router,
+    searchParams,
+    startStream,
+    applyStatusSnapshot,
+  ]);
 
   // Fetch department-tailored quiz/tips/game content ONLY after profile step completes.
   useEffect(() => {
@@ -225,25 +537,54 @@ export default function SyncPage() {
   const handleRetryStep = async (key: string) => {
     setRetryingKey(key);
     setSteps((prev) =>
-      prev.map((s) => (s.key === key ? { ...s, state: "running", message: null } : s))
+      prev.map((s) => (s.key === key ? { ...s, state: "running", message: null, errorType: null } : s))
     );
     try {
       const updated = await retrySyncStep(key);
-      setSteps((prev) =>
-        prev.map((s) =>
+      setSteps((prev) => {
+        const next = prev.map((s) =>
           s.key === key
             ? {
                 ...s,
                 state: updated.state,
                 status: updated.status,
                 message: updated.message,
+                errorType: updated.errorType ?? null,
+                lastSyncedAt: updated.lastSyncedAt ?? s.lastSyncedAt,
+                preservedCached: updated.preservedCached ?? false,
               }
             : s
-        )
-      );
+        );
+        const failed = getFailedStepKeys(next);
+        const outcome: SyncOutcome =
+          failed.length === 0 ? "success" : failed.length >= next.length ? "failed" : "partly_synced";
+        setComplete((curr) =>
+          curr
+            ? {
+                ...curr,
+                syncOutcome: outcome,
+                failedSteps: failed,
+                lastSyncedAt: updated.lastSyncedAt || curr.lastSyncedAt,
+                reauthRequired: failed.length === 0 ? false : curr.reauthRequired,
+              }
+            : curr
+        );
+        if (failed.length === 0) {
+          setStreamError(null);
+          setReauthRequired(false);
+        }
+        return next;
+      });
       bumpDataVersion();
       await refreshSession();
     } catch (err) {
+      if (err instanceof ApiError && err.code === "reauth_required") {
+        setReauthRequired(true);
+        setReauthOpen(true);
+      }
+      if (err instanceof ApiError && err.retryAfter && err.retryAfter > 0) {
+        setThrottleWait(err.retryAfter);
+      }
       setSteps((prev) =>
         prev.map((s) =>
           s.key === key
@@ -260,16 +601,74 @@ export default function SyncPage() {
     }
   };
 
+  const failedSteps = useMemo(() => steps.filter((s) => s.state === "error"), [steps]);
+  const failedKeys = useMemo(() => failedSteps.map((s) => s.key), [failedSteps]);
+
+  const handleRetryFailedOnly = () => {
+    if (failedKeys.length === 0) return;
+    if (reauthRequired && !session?.hasStoredCredential) {
+      setReauthOpen(true);
+      return;
+    }
+    startStream({
+      mode: "retry_failed",
+      steps: failedKeys,
+      preserveExistingSteps: true,
+    });
+  };
+
   const completedCount = useMemo(
     () =>
       steps.filter((s) => s.state === "done" || s.state === "not_published" || s.state === "error")
         .length,
     [steps]
   );
-  const failedSteps = useMemo(() => steps.filter((s) => s.state === "error"), [steps]);
   const progressPct = Math.round((completedCount / Math.max(1, steps.length)) * 100);
-  const isFinished = complete !== null || completedCount === steps.length;
-  const cachedTimestamp = formatLastSyncedIst(session?.lastSyncedAt);
+  const derivedState = useMemo(() => deriveSyncOutcome(steps), [steps]);
+  const isFinished =
+    !reconnecting && (complete !== null || (completedCount === steps.length && derivedState !== "running"));
+
+  const finalOutcome: SyncOutcome | null = isFinished
+    ? complete?.syncOutcome ??
+      (failedSteps.length === 0
+        ? "success"
+        : failedSteps.length >= steps.length
+          ? "failed"
+          : "partly_synced")
+    : null;
+
+  const outcomeBadgeStyles =
+    finalOutcome === "success"
+      ? {
+          color: "var(--ec-present)",
+          borderColor: "color-mix(in srgb, var(--ec-present) 45%, transparent)",
+          backgroundColor: "color-mix(in srgb, var(--ec-present) 14%, transparent)",
+        }
+      : finalOutcome === "partly_synced"
+        ? {
+            color: "var(--ec-exemption)",
+            borderColor: "color-mix(in srgb, var(--ec-exemption) 45%, transparent)",
+            backgroundColor: "color-mix(in srgb, var(--ec-exemption) 14%, transparent)",
+          }
+        : finalOutcome === "failed"
+          ? {
+              color: "var(--ec-absent)",
+              borderColor: "color-mix(in srgb, var(--ec-absent) 45%, transparent)",
+              backgroundColor: "color-mix(in srgb, var(--ec-absent) 14%, transparent)",
+            }
+          : undefined;
+
+  const headingText = reconnecting
+    ? "Reconnecting to Your Sync…"
+    : !isFinished
+      ? "Syncing Your Portal Data"
+      : finalOutcome === "success"
+        ? "Sync Complete"
+        : finalOutcome === "partly_synced"
+          ? "Partly Synced"
+          : "Sync Failed";
+
+  const cachedTimestamp = formatDatasetSyncTimeIst(complete?.lastSyncedAt || session?.lastSyncedAt);
 
   return (
     <div className="relative min-h-screen bg-[var(--ec-bg)] text-[var(--ec-text)] overflow-x-hidden">
@@ -279,23 +678,52 @@ export default function SyncPage() {
         {/* Top Banner */}
         <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3 py-1 ec-text-12 font-mono text-[var(--ec-muted)]">
-              <ShieldCheck className="h-3.5 w-3.5 text-[var(--ec-accent)]" aria-hidden="true" />
-              Live Read-Only Portal Sync · {session?.rollNumber ?? "…"}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-full border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3 py-1 ec-text-12 font-mono text-[var(--ec-muted)]">
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--ec-accent)]" aria-hidden="true" />
+                Live Read-Only Portal Sync · {session?.rollNumber ?? "…"}
+              </div>
+              {finalOutcome && (
+                <span
+                  data-testid="sync-outcome-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ec-text-12 font-bold"
+                  style={outcomeBadgeStyles}
+                >
+                  {finalOutcome === "success" ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : finalOutcome === "partly_synced" ? (
+                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {formatSyncOutcomeLabel(finalOutcome)}
+                </span>
+              )}
             </div>
             <h1 className="ec-text-36 font-extrabold">
               <GradientText
                 colors={[tokens.primary, tokens.accent, tokens.primary]}
                 animationSpeed={6}
               >
-                {isFinished
-                  ? "Your CampusOS Is Ready"
-                  : "Syncing Your Portal Data"}
+                {headingText}
               </GradientText>
             </h1>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {isFinished && failedKeys.length > 0 && (
+              <button
+                type="button"
+                disabled={isThrottled || retryingKey !== null}
+                onClick={handleRetryFailedOnly}
+                className="inline-flex items-center gap-2 rounded-2xl border border-[var(--ec-primary)] bg-[var(--ec-surface)] px-4 py-3 ec-text-14 font-bold text-[var(--ec-primary)] hover:bg-[var(--ec-primary)]/10 disabled:opacity-50 transition cursor-pointer"
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                {isThrottled
+                  ? `Wait ${throttleWait}s`
+                  : `Retry failed items (${failedKeys.length})`}
+              </button>
+            )}
             {session?.hasSyncedData && !isFinished && (
               <button
                 type="button"
@@ -306,7 +734,7 @@ export default function SyncPage() {
                 View Cached Data
               </button>
             )}
-            {isFinished && (
+            {isFinished && (session?.hasSyncedData || finalOutcome !== "failed") && (
               <button
                 type="button"
                 onClick={() => router.push("/dashboard")}
@@ -324,11 +752,17 @@ export default function SyncPage() {
 
         {/* Genuine Progress Bar */}
         <div className="rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface)] p-4 space-y-2.5">
-          <div className="flex items-center justify-between ec-text-14">
+          <div className="flex flex-wrap items-center justify-between gap-2 ec-text-14">
             <span className="font-semibold text-[var(--ec-text)]">
-              {isFinished
-                ? `Completed ${completedCount} of ${steps.length} datasets`
-                : `Synced ${completedCount} of ${steps.length} datasets`}
+              {reconnecting
+                ? "Connection interrupted — reconnecting to your running sync…"
+                : isFinished
+                  ? finalOutcome === "success"
+                    ? `Success: synced all ${steps.length} datasets`
+                    : finalOutcome === "partly_synced"
+                      ? `Partly synced: ${steps.length - failedSteps.length} of ${steps.length} datasets succeeded (${failedSteps.length} failed)`
+                      : `Failed: ${failedSteps.length} of ${steps.length} datasets could not refresh`
+                  : `Synced ${completedCount} of ${steps.length} datasets`}
             </span>
             <span className="font-mono font-bold text-[var(--ec-primary)]">{progressPct}%</span>
           </div>
@@ -337,7 +771,12 @@ export default function SyncPage() {
               className="h-full rounded-full transition-all duration-300"
               style={{
                 width: `${progressPct}%`,
-                background: `linear-gradient(90deg, var(--ec-primary), var(--ec-accent))`,
+                background:
+                  finalOutcome === "failed"
+                    ? "var(--ec-absent)"
+                    : finalOutcome === "partly_synced"
+                      ? "var(--ec-exemption)"
+                      : `linear-gradient(90deg, var(--ec-primary), var(--ec-accent))`,
               }}
             />
           </div>
@@ -349,45 +788,103 @@ export default function SyncPage() {
           )}
         </div>
 
-        {streamError && (
+        {/* Reconnecting Notice */}
+        {reconnecting && (
+          <div
+            role="status"
+            className="rounded-2xl border px-4 py-3 flex items-center gap-3 ec-text-14"
+            style={{
+              borderColor: "color-mix(in srgb, var(--ec-primary) 45%, transparent)",
+              backgroundColor: "color-mix(in srgb, var(--ec-primary) 10%, transparent)",
+            }}
+          >
+            <WifiOff className="h-5 w-5 text-[var(--ec-primary)] shrink-0" aria-hidden="true" />
+            <span className="text-[var(--ec-text)]">
+              Stream disconnected. Your sync is still running on the server — reconnecting to live
+              progress automatically…
+            </span>
+          </div>
+        )}
+
+        {/* Expired Session / Stream Error Banner */}
+        {(streamError || reauthRequired) && !reconnecting && (
           <div
             role="alert"
             className="rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             style={{
-              borderColor: "color-mix(in srgb, var(--ec-absent) 45%, transparent)",
-              backgroundColor: "color-mix(in srgb, var(--ec-absent) 12%, transparent)",
+              borderColor:
+                finalOutcome === "partly_synced"
+                  ? "color-mix(in srgb, var(--ec-exemption) 45%, transparent)"
+                  : "color-mix(in srgb, var(--ec-absent) 45%, transparent)",
+              backgroundColor:
+                finalOutcome === "partly_synced"
+                  ? "color-mix(in srgb, var(--ec-exemption) 12%, transparent)"
+                  : "color-mix(in srgb, var(--ec-absent) 12%, transparent)",
             }}
           >
             <div className="flex items-start gap-2.5 ec-text-14">
-              <AlertTriangle className="h-5 w-5 text-[var(--ec-absent)] shrink-0 mt-0.5" />
+              <AlertTriangle
+                className="h-5 w-5 shrink-0 mt-0.5"
+                style={{
+                  color:
+                    finalOutcome === "partly_synced" ? "var(--ec-exemption)" : "var(--ec-absent)",
+                }}
+              />
               <div className="space-y-1">
-                <p className="font-semibold text-[var(--ec-text)]">{streamError}</p>
+                <p className="font-semibold text-[var(--ec-text)]">
+                  {reauthRequired
+                    ? "Your college portal session expired. Sign in again to refresh live data."
+                    : streamError}
+                </p>
                 {throttleWait > 0 && (
                   <p className="ec-text-12 font-mono text-[var(--ec-exemption)]">
                     Portal cooldown remaining: {throttleWait}s
                   </p>
                 )}
-                {session?.hasSyncedData && cachedTimestamp && (
+                {session?.hasSyncedData && (
                   <p className="ec-text-12 text-[var(--ec-muted)]">
-                    Your last synced snapshot from <span className="font-mono">{cachedTimestamp} IST</span> is safe and ready to browse.
+                    Previously synced data (<span className="font-mono">{cachedTimestamp}</span>) was
+                    not overwritten and remains available.
                   </p>
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={throttleWait > 0}
-                onClick={startStream}
-                className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3.5 py-2 ec-text-14 font-semibold hover:border-[var(--ec-primary)] disabled:opacity-50 cursor-pointer"
-              >
-                {throttleWait > 0 ? `Wait ${throttleWait}s` : "Retry Sync"}
-              </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {reauthRequired ? (
+                <button
+                  type="button"
+                  onClick={() => setReauthOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ec-primary)] px-4 py-2 ec-text-14 font-bold text-white cursor-pointer"
+                >
+                  <LogIn className="h-4 w-4" aria-hidden="true" />
+                  Sign In Again
+                </button>
+              ) : failedKeys.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={throttleWait > 0}
+                  onClick={handleRetryFailedOnly}
+                  className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3.5 py-2 ec-text-14 font-semibold hover:border-[var(--ec-primary)] disabled:opacity-50 cursor-pointer"
+                >
+                  {throttleWait > 0
+                    ? `Wait ${throttleWait}s`
+                    : `Retry Failed (${failedKeys.length})`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={throttleWait > 0}
+                  onClick={() => startStream({ mode: "full", preserveExistingSteps: true })}
+                  className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3.5 py-2 ec-text-14 font-semibold hover:border-[var(--ec-primary)] disabled:opacity-50 cursor-pointer"
+                >
+                  {throttleWait > 0 ? `Wait ${throttleWait}s` : "Retry Sync"}
+                </button>
+              )}
               {session?.hasSyncedData && (
                 <button
                   type="button"
                   onClick={() => router.push("/dashboard")}
-                  className="rounded-xl bg-[var(--ec-primary)] px-3.5 py-2 ec-text-14 font-semibold text-white cursor-pointer"
+                  className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface)] px-3.5 py-2 ec-text-14 font-semibold text-[var(--ec-text)] cursor-pointer"
                 >
                   Open Cached Dashboard
                 </button>
@@ -403,8 +900,19 @@ export default function SyncPage() {
             aria-label="Dataset sync checklist"
             className="lg:col-span-5 rounded-3xl border border-[var(--ec-border)] bg-[var(--ec-surface)] p-5 space-y-2.5"
           >
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <h2 className="ec-text-20 font-bold text-[var(--ec-text)]">Portal Datasets</h2>
+              {isFinished && failedKeys.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isThrottled || retryingKey !== null}
+                  onClick={handleRetryFailedOnly}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--ec-primary)]/50 bg-[var(--ec-primary)]/10 px-2.5 py-1 ec-text-12 font-semibold text-[var(--ec-primary)] hover:bg-[var(--ec-primary)]/20 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retry failed ({failedKeys.length})
+                </button>
+              )}
             </div>
 
             <ul className="space-y-2">
@@ -415,35 +923,37 @@ export default function SyncPage() {
                     key={step.key}
                     className="rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3.5 py-3 flex items-center justify-between gap-3"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      {step.state === "done" ? (
-                        <CheckCircle2
-                          className="h-5 w-5 text-[var(--ec-present)] shrink-0"
-                          aria-label="Synced"
-                        />
-                      ) : step.state === "not_published" ? (
-                        <Clock3
-                          className="h-5 w-5 text-[var(--ec-exemption)] shrink-0"
-                          aria-label="Not yet published"
-                        />
-                      ) : step.state === "error" ? (
-                        <AlertTriangle
-                          className="h-5 w-5 text-[var(--ec-absent)] shrink-0"
-                          aria-label="Failed"
-                        />
-                      ) : step.state === "running" || isRetrying ? (
-                        <Loader2
-                          className="h-5 w-5 text-[var(--ec-primary)] animate-spin shrink-0"
-                          aria-label="Syncing"
-                        />
-                      ) : (
-                        <span
-                          className="h-5 w-5 rounded-full border-2 border-[var(--ec-border)] shrink-0"
-                          aria-label="Waiting"
-                        />
-                      )}
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="mt-0.5 shrink-0">
+                        {step.state === "done" ? (
+                          <CheckCircle2
+                            className="h-5 w-5 text-[var(--ec-present)]"
+                            aria-label="Synced"
+                          />
+                        ) : step.state === "not_published" ? (
+                          <Clock3
+                            className="h-5 w-5 text-[var(--ec-exemption)]"
+                            aria-label="Not yet published"
+                          />
+                        ) : step.state === "error" ? (
+                          <AlertTriangle
+                            className="h-5 w-5 text-[var(--ec-absent)]"
+                            aria-label="Failed"
+                          />
+                        ) : step.state === "running" || isRetrying ? (
+                          <Loader2
+                            className="h-5 w-5 text-[var(--ec-primary)] animate-spin"
+                            aria-label="Syncing"
+                          />
+                        ) : (
+                          <span
+                            className="block h-5 w-5 rounded-full border-2 border-[var(--ec-border)]"
+                            aria-label="Waiting"
+                          />
+                        )}
+                      </div>
 
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-0.5">
                         <div className="ec-text-14 font-semibold text-[var(--ec-text)] truncate">
                           {step.label}
                         </div>
@@ -457,6 +967,10 @@ export default function SyncPage() {
                             {step.message || "Unavailable"}
                           </div>
                         )}
+                        <div className="text-[11px] font-mono text-[var(--ec-muted)] truncate">
+                          Last synced: {formatDatasetSyncTimeIst(step.lastSyncedAt)}
+                          {step.preservedCached ? " · Cached data kept" : ""}
+                        </div>
                       </div>
                     </div>
 
@@ -490,6 +1004,40 @@ export default function SyncPage() {
           </div>
         </div>
       </div>
+
+      <ReauthModal
+        open={reauthOpen}
+        rollNumber={session?.rollNumber ?? ""}
+        onClose={() => setReauthOpen(false)}
+        onSuccess={() => {
+          setReauthOpen(false);
+          setReauthRequired(false);
+          setStreamError(null);
+          if (failedKeys.length > 0 && failedKeys.length < steps.length) {
+            startStream({
+              mode: "retry_failed",
+              steps: failedKeys,
+              preserveExistingSteps: true,
+            });
+          } else {
+            startStream({ mode: "full", preserveExistingSteps: true });
+          }
+        }}
+      />
     </div>
+  );
+}
+
+export default function SyncPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen w-full bg-[var(--ec-bg)] flex items-center justify-center ec-text-14 text-[var(--ec-muted)]">
+          Loading sync…
+        </div>
+      }
+    >
+      <SyncPageInner />
+    </Suspense>
   );
 }

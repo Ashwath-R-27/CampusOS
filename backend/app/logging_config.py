@@ -24,7 +24,7 @@ _ROLL_RE = re.compile(r"\b\d{2}[A-Za-z]{1,3}\d{2,4}\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+91[\s-]?)?[6-9]\d{9}(?!\d)")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|cookie|set-cookie|authorization|token|secret|api[_-]?key|x-goog-api-key)\s*([=:])\s*([^\s,;\"']+)"
+    r"(?i)\b(password|passwd|pwd|cookie|set-cookie|authorization|token|secret|api[_-]?key|x-goog-api-key|asp\.net_sessionid|sz1_session|sz2_session|ecampus_session|campusos_csrf|\.aspxauth|__requestverificationtoken|__viewstate|__eventvalidation)\s*([=:])\s*([^\s,;\"']+)"
 )
 _HEX_TOKEN_RE = re.compile(r"\b[a-fA-F0-9]{48,}\b")
 
@@ -99,6 +99,7 @@ def configure_logging(settings: Settings) -> None:
         "campusos",
         "campusos.api",
         "campusos.portal",
+        "campusos.sync",
         "campusos.photo",
         "campusos.sync_content",
     ):

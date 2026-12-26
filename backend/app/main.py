@@ -59,9 +59,14 @@ from app.security import (
 )
 from app.sync_content import SyncContentService
 from app.sync_manager import (
+    ALL_STEP_KEYS,
+    STEP_LABEL_MAP,
     SYNC_STEPS,
+    _build_initial_steps_state,
     async_execute_full_sync,
     async_retry_single_step,
+    build_student_sync_status,
+    compute_sync_outcome,
     execute_full_sync,
     format_sse,
     is_valid_attendance_snapshot,
@@ -84,6 +89,10 @@ class LoginRequest(BaseModel):
 
 class ReauthRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=64)
+
+
+class RetryFailedRequest(BaseModel):
+    steps: list[str] | None = None
 
 
 class SimulationMarkModel(BaseModel):
@@ -153,7 +162,10 @@ def create_app(
         connection_wait_timeout_seconds=settings.portal_connection_wait_timeout_seconds,
         throttle_base_seconds=settings.portal_throttle_base_seconds,
         throttle_max_seconds=settings.portal_throttle_max_seconds,
+        stale_sync_timeout_seconds=settings.sync_stale_timeout_seconds,
     )
+    if settings.sync_recover_on_startup:
+        portal_runtime.recover_stuck_syncs(on_startup=True)
     sync_content_service = SyncContentService(settings)
     demo_sessions = DemoSessionStore(ttl_seconds=settings.session_ttl_hours * 3600)
 
@@ -948,6 +960,15 @@ def create_app(
         )
         datasets = db.get_all_datasets(roll)
         throttle_rem, throttle_reason = portal_runtime.get_global_throttle()
+        active_stream = portal_runtime.get_active_sync(roll)
+        sync_snap = build_student_sync_status(
+            db,
+            roll,
+            is_running=active_stream is not None,
+            active_run_id=active_stream.run_id if active_stream else None,
+            throttle_rem=throttle_rem,
+            throttle_reason=throttle_reason,
+        )
         return {
             "authenticated": True,
             "isDemo": False,
@@ -971,6 +992,11 @@ def create_app(
             "lastSyncStatus": student.get("last_sync_status"),
             "lastSyncError": student.get("last_sync_error"),
             "lastSyncAttemptedAt": student.get("last_sync_attempted_at"),
+            "syncOutcome": sync_snap["overallStatus"]
+            if sync_snap["overallStatus"] in ("success", "partly_synced", "failed")
+            else None,
+            "activeSyncRunId": active_stream.run_id if active_stream else None,
+            "failedSyncSteps": sync_snap["failedSteps"],
             "hasSyncedData": len(datasets) > 0,
             "rememberMe": bool(sess.get("remember_me")),
             "hasStoredCredential": bool(sess.get("encrypted_password")),
@@ -983,26 +1009,313 @@ def create_app(
         }
 
     # ------------------------------------------------------------------
-    # Direct Async Sync (NO queue, strict 1 sync per student, SSE streaming)
+    # Direct Async Sync (NO queue, strict 1 sync per student, disconnect-safe SSE)
     # ------------------------------------------------------------------
+
+    def _make_consented_async_relogin(sess: dict[str, Any]):
+        """Returns a single-use async re-login callback ONLY if the student consented to storing password."""
+        enc_pw = sess.get("encrypted_password")
+        if not (enc_pw and cipher.configured):
+            return None
+        try:
+            password = cipher.decrypt(enc_pw)
+        except ValueError:
+            return None
+        if not password:
+            return None
+
+        roll = sess["roll_number"]
+        token_hash = sess["token_hash"]
+
+        async def _relogin() -> AsyncPortalSessions | PortalSessions:
+            throttle_rem, _ = await asyncio.to_thread(portal_runtime.get_global_throttle)
+            if throttle_rem > 0:
+                raise PortalThrottledError(
+                    f"The college portal is busy right now. Please wait {throttle_rem}s.",
+                    retry_after=throttle_rem,
+                    scope="global",
+                )
+            fresh = await _invoke_portal_auth(roll, password)
+            await asyncio.to_thread(live_sessions.put, token_hash, fresh)
+            return fresh
+
+        return _relogin
+
+    def _make_consented_sync_relogin(sess: dict[str, Any]):
+        """Sync counterpart for unit-test sync sessions (only if student consented to storing password)."""
+        async_fn = _make_consented_async_relogin(sess)
+        if async_fn is None:
+            return None
+
+        def _sync_relogin() -> PortalSessions:
+            res = asyncio.run(async_fn())
+            if isinstance(res, PortalSessions):
+                return res
+            cookies = res.export_cookies()
+            return PortalSessions.from_serialized_cookies(
+                roll_number=sess["roll_number"],
+                cookies=cookies,
+                portal_config=portal_config,
+            )
+
+        return _sync_relogin
+
+    async def _persist_rotated_cookies_async(
+        token_hash: str, active_sessions: AsyncPortalSessions | PortalSessions
+    ) -> None:
+        cookies = active_sessions.export_cookies()
+        if cookies.get("sz1") or cookies.get("sz2"):
+            await asyncio.to_thread(live_sessions.put, token_hash, active_sessions)
+
+    def _persist_rotated_cookies_sync(
+        token_hash: str, active_sessions: AsyncPortalSessions | PortalSessions
+    ) -> None:
+        cookies = active_sessions.export_cookies()
+        if cookies.get("sz1") or cookies.get("sz2"):
+            live_sessions.put(token_hash, active_sessions)
+
+    def _replay_status_as_sse(snap: dict[str, Any]) -> StreamingResponse:
+        async def _gen() -> AsyncIterator[str]:
+            yield format_sse(
+                "sync_init",
+                {
+                    "runId": snap.get("runId"),
+                    "mode": snap.get("mode") or "full",
+                    "targetSteps": [],
+                    "steps": snap.get("datasets") or [],
+                    "startedAt": snap.get("startedAt") or snap.get("lastSyncedAt"),
+                    "replayed": True,
+                },
+            )
+            completed = 0
+            total = len(snap.get("datasets") or SYNC_STEPS)
+            for ds in snap.get("datasets") or []:
+                if ds.get("state") in ("done", "not_published", "error"):
+                    completed += 1
+                yield format_sse(
+                    "step_update",
+                    {
+                        "runId": snap.get("runId"),
+                        "key": ds["key"],
+                        "label": ds["label"],
+                        "state": ds["state"],
+                        "status": ds.get("status"),
+                        "message": ds.get("message"),
+                        "errorType": ds.get("errorType"),
+                        "lastSyncedAt": ds.get("lastSyncedAt"),
+                        "preservedCached": bool(ds.get("preservedCached")),
+                        "completedCount": completed,
+                        "totalCount": total,
+                    },
+                )
+            outcome = snap.get("overallStatus")
+            if outcome not in ("success", "partly_synced", "failed"):
+                outcome = compute_sync_outcome(len(snap.get("failedSteps") or []), total)
+            yield format_sse(
+                "sync_complete",
+                {
+                    "runId": snap.get("runId"),
+                    "mode": snap.get("mode") or "full",
+                    "syncOutcome": outcome,
+                    "lastSyncedAt": snap.get("lastSyncedAt"),
+                    "completedCount": snap.get("completedCount") or completed,
+                    "totalCount": total,
+                    "failedSteps": snap.get("failedSteps") or [],
+                    "reauthRequired": bool(snap.get("reauthRequired")),
+                    "errorCode": snap.get("errorCode"),
+                    "errorMessage": snap.get("errorMessage"),
+                    "retryAfter": snap.get("portalThrottledForSeconds") or None,
+                    "prunedSimulationsCount": snap.get("prunedSimulationsCount") or 0,
+                    "datasets": snap.get("datasets") or [],
+                    "replayed": True,
+                },
+            )
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/api/sync/steps")
     def sync_steps(sess: dict[str, Any] = Depends(require_session)):
         _ = sess
         return {"steps": SYNC_STEPS}
 
+    @app.get("/api/sync/status")
+    def sync_status_endpoint(sess: dict[str, Any] = Depends(require_session)):
+        if sess.get("is_demo"):
+            demo: DemoSession = sess["demo_session"]
+            synced_at = demo.bundle["syncedAt"]
+            return {
+                "isRunning": False,
+                "runId": None,
+                "mode": "full",
+                "overallStatus": "success",
+                "startedAt": synced_at,
+                "finishedAt": synced_at,
+                "lastSyncedAt": synced_at,
+                "lastSyncStatus": "ok",
+                "errorCode": None,
+                "errorMessage": None,
+                "reauthRequired": False,
+                "portalThrottledForSeconds": 0,
+                "portalThrottleReason": None,
+                "completedCount": len(SYNC_STEPS),
+                "totalCount": len(SYNC_STEPS),
+                "failedSteps": [],
+                "prunedSimulationsCount": 0,
+                "datasets": [
+                    {
+                        "key": s["key"],
+                        "label": s["label"],
+                        "state": "done",
+                        "status": "ready",
+                        "message": None,
+                        "errorType": None,
+                        "lastSyncedAt": synced_at,
+                        "preservedCached": False,
+                    }
+                    for s in SYNC_STEPS
+                ],
+            }
+        roll = sess["roll_number"]
+        portal_runtime.recover_stuck_syncs(on_startup=False)
+        active = portal_runtime.get_active_sync(roll)
+        throttle_rem, throttle_reason = portal_runtime.get_global_throttle()
+        return build_student_sync_status(
+            db,
+            roll,
+            is_running=active is not None,
+            active_run_id=active.run_id if active else None,
+            throttle_rem=throttle_rem,
+            throttle_reason=throttle_reason,
+        )
+
     @app.get("/api/sync/stream")
-    async def sync_stream(sess: dict[str, Any] = Depends(require_session)):
+    async def sync_stream(
+        mode: Literal["full", "retry_failed", "attach"] = "full",
+        run_id: str | None = None,
+        steps: str | None = None,
+        sess: dict[str, Any] = Depends(require_session),
+    ):
         _reject_demo_portal_action(sess)
         roll = sess["roll_number"]
         token_hash = sess["token_hash"]
 
-        # Check if a sync is already running for this student (attach to existing stream in-process,
-        # or return 409 if another worker owns the PostgreSQL lock).
+        # 1. Reconnect by run_id (if running OR already finished while browser was disconnected)
+        if run_id:
+            existing_by_id = portal_runtime.get_stream_by_run_id(roll, run_id)
+            if existing_by_id is not None:
+                sub_q = existing_by_id.subscribe()
+
+                async def _attached_gen() -> AsyncIterator[str]:
+                    try:
+                        while True:
+                            try:
+                                item = await asyncio.wait_for(sub_q.get(), timeout=10.0)
+                            except asyncio.TimeoutError:
+                                yield ": keep-alive\n\n"
+                                if existing_by_id.done:
+                                    break
+                                continue
+                            if item is None:
+                                break
+                            ev_name, ev_data = item
+                            yield format_sse(ev_name, ev_data)
+                            if ev_name in ("sync_complete", "sync_error"):
+                                break
+                    finally:
+                        existing_by_id.unsubscribe(sub_q)
+
+                return StreamingResponse(
+                    _attached_gen(),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache, no-transform",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+
+            await asyncio.to_thread(portal_runtime.recover_stuck_syncs, on_startup=False)
+            persisted_run = await asyncio.to_thread(db.get_sync_run, run_id, roll_number=roll)
+            if persisted_run is not None and persisted_run["status"] != "running":
+                throttle_rem, throttle_reason = await asyncio.to_thread(
+                    portal_runtime.get_global_throttle
+                )
+                snap = await asyncio.to_thread(
+                    build_student_sync_status,
+                    db,
+                    roll,
+                    is_running=False,
+                    active_run_id=run_id,
+                    throttle_rem=throttle_rem,
+                    throttle_reason=throttle_reason,
+                )
+                return _replay_status_as_sse(snap)
+
+        # 2. Attach-only mode: attach to active sync if running, or replay latest finished run without starting new sync
+        if mode == "attach":
+            active = portal_runtime.get_active_sync(roll)
+            if active is None:
+                await asyncio.to_thread(portal_runtime.recover_stuck_syncs, on_startup=False)
+                throttle_rem, throttle_reason = await asyncio.to_thread(
+                    portal_runtime.get_global_throttle
+                )
+                snap = await asyncio.to_thread(
+                    build_student_sync_status,
+                    db,
+                    roll,
+                    is_running=False,
+                    throttle_rem=throttle_rem,
+                    throttle_reason=throttle_reason,
+                )
+                return _replay_status_as_sse(snap)
+
+        # Resolve target steps for retry_failed mode
+        target_steps_list: list[str] | None = None
+        if mode == "retry_failed":
+            if steps:
+                requested = [s.strip() for s in steps.split(",") if s.strip()]
+                invalid = [s for s in requested if s not in STEP_LABEL_MAP]
+                if invalid:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": "invalid_step",
+                            "message": f"Unknown sync step(s): {', '.join(invalid)}",
+                        },
+                    )
+                target_steps_list = requested
+            else:
+                cur_snap = await asyncio.to_thread(build_student_sync_status, db, roll)
+                target_steps_list = list(cur_snap["failedSteps"])
+            if not target_steps_list:
+                throttle_rem, throttle_reason = await asyncio.to_thread(
+                    portal_runtime.get_global_throttle
+                )
+                snap = await asyncio.to_thread(
+                    build_student_sync_status,
+                    db,
+                    roll,
+                    is_running=False,
+                    throttle_rem=throttle_rem,
+                    throttle_reason=throttle_reason,
+                )
+                return _replay_status_as_sse(snap)
+
+        # 3. Start or attach to the single allowed sync for this student
+        lock_ttl = max(30, int(settings.sync_stale_timeout_seconds))
         created_stream, existing_stream = await asyncio.to_thread(
             portal_runtime.try_start_sync,
             roll,
-            ttl_seconds=settings.portal_sync_timeout_seconds + 30,
+            ttl_seconds=lock_ttl,
+            mode=mode if mode != "attach" else "full",
         )
 
         if created_stream is None and existing_stream is None:
@@ -1018,7 +1331,6 @@ def create_app(
         sub_queue = target_stream.subscribe()
 
         if created_stream is not None:
-            # Verify portal session / throttle before starting the async sync task
             try:
                 throttle_rem, throttle_reason = await asyncio.to_thread(
                     portal_runtime.get_global_throttle
@@ -1034,23 +1346,56 @@ def create_app(
                         },
                     )
                 portal_sessions, should_close = await _get_reusable_portal_sessions(sess)
+                eff_targets = target_steps_list or list(ALL_STEP_KEYS)
+                init_steps = await asyncio.to_thread(
+                    _build_initial_steps_state, db, roll, eff_targets
+                )
+                await asyncio.to_thread(
+                    db.create_sync_run,
+                    run_id=created_stream.run_id,
+                    roll_number=roll,
+                    mode=created_stream.mode,
+                    worker_id=portal_runtime.worker_id,
+                    target_steps=eff_targets,
+                    steps=init_steps,
+                )
             except Exception:
                 target_stream.unsubscribe(sub_queue)
                 await asyncio.to_thread(portal_runtime.finish_sync, created_stream)
                 raise
 
             async def _run_sync_task() -> None:
+                hb_stop = asyncio.Event()
+
+                async def _heartbeat_loop() -> None:
+                    interval = max(1.0, float(settings.sync_heartbeat_interval_seconds))
+                    while not hb_stop.is_set():
+                        try:
+                            await asyncio.wait_for(hb_stop.wait(), timeout=interval)
+                            break
+                        except asyncio.TimeoutError:
+                            try:
+                                await asyncio.to_thread(
+                                    portal_runtime.renew_sync,
+                                    created_stream,
+                                    ttl_seconds=lock_ttl,
+                                )
+                            except Exception:
+                                pass
+
+                hb_task = asyncio.create_task(_heartbeat_loop())
                 try:
                     def _on_profile(dept_code: str | None, dept_name: str | None) -> None:
                         sync_content_service.trigger_background_generation(db, dept_code, dept_name)
 
                     def _heartbeat() -> None:
-                        portal_runtime.renew_sync(
-                            created_stream, ttl_seconds=settings.portal_sync_timeout_seconds + 30
-                        )
+                        try:
+                            portal_runtime.renew_sync(created_stream, ttl_seconds=lock_ttl)
+                        except Exception:
+                            pass
 
                     if isinstance(portal_sessions, AsyncPortalSessions):
-                        await asyncio.wait_for(
+                        summary = await asyncio.wait_for(
                             async_execute_full_sync(
                                 db,
                                 portal_sessions,
@@ -1058,11 +1403,19 @@ def create_app(
                                 emit=created_stream.publish,
                                 on_profile_ready=_on_profile,
                                 on_progress_heartbeat=_heartbeat,
+                                target_steps=target_steps_list,
+                                relogin_fn=_make_consented_async_relogin(sess),
+                                on_sessions_rotated=lambda s: _persist_rotated_cookies_async(
+                                    token_hash, s
+                                ),
+                                run_id=created_stream.run_id,
+                                mode=created_stream.mode,
+                                step_timeout_seconds=float(settings.sync_step_timeout_seconds),
                             ),
                             timeout=float(settings.portal_sync_timeout_seconds),
                         )
                     else:
-                        await asyncio.wait_for(
+                        summary = await asyncio.wait_for(
                             asyncio.to_thread(
                                 execute_full_sync,
                                 db,
@@ -1071,8 +1424,26 @@ def create_app(
                                 emit=created_stream.publish,
                                 on_profile_ready=_on_profile,
                                 on_progress_heartbeat=_heartbeat,
+                                target_steps=target_steps_list,
+                                relogin_fn=_make_consented_sync_relogin(sess),
+                                on_sessions_rotated=lambda s: _persist_rotated_cookies_sync(
+                                    token_hash, s
+                                ),
+                                run_id=created_stream.run_id,
+                                mode=created_stream.mode,
                             ),
                             timeout=float(settings.portal_sync_timeout_seconds),
+                        )
+
+                    if summary.get("errorCode") == "portal_throttled" and summary.get("retryAfter"):
+                        await asyncio.to_thread(
+                            portal_runtime.set_global_throttle,
+                            int(summary["retryAfter"]),
+                            summary.get("errorMessage") or "Portal throttled",
+                        )
+                    if summary.get("reauthRequired"):
+                        await asyncio.to_thread(
+                            live_sessions.remove, token_hash, roll_number=roll
                         )
                 except PortalThrottledError as exc:
                     wait_s = exc.retry_after
@@ -1083,6 +1454,7 @@ def create_app(
                     created_stream.publish(
                         "sync_error",
                         {
+                            "runId": created_stream.run_id,
                             "code": "portal_throttled",
                             "message": str(exc),
                             "retryAfter": wait_s,
@@ -1093,6 +1465,7 @@ def create_app(
                     created_stream.publish(
                         "sync_error",
                         {
+                            "runId": created_stream.run_id,
                             "code": "reauth_required",
                             "message": str(exc)
                             or "Your portal session expired. Sign in again to refresh live data.",
@@ -1108,6 +1481,7 @@ def create_app(
                     created_stream.publish(
                         "sync_error",
                         {
+                            "runId": created_stream.run_id,
                             "code": "portal_slow",
                             "message": "The college portal is responding too slowly right now. Your cached data remains available.",
                         },
@@ -1116,6 +1490,7 @@ def create_app(
                     created_stream.publish(
                         "sync_error",
                         {
+                            "runId": created_stream.run_id,
                             "code": "portal_busy",
                             "message": str(exc),
                         },
@@ -1131,11 +1506,18 @@ def create_app(
                     created_stream.publish(
                         "sync_error",
                         {
+                            "runId": created_stream.run_id,
                             "code": "portal_unavailable",
                             "message": "The college portal is currently unavailable. Your cached data remains available.",
                         },
                     )
                 finally:
+                    hb_stop.set()
+                    hb_task.cancel()
+                    try:
+                        await hb_task
+                    except BaseException:
+                        pass
                     if should_close and isinstance(portal_sessions, AsyncPortalSessions):
                         await portal_sessions.aclose()
                     await asyncio.to_thread(portal_runtime.finish_sync, created_stream)
@@ -1146,9 +1528,9 @@ def create_app(
             try:
                 while True:
                     try:
-                        item = await asyncio.wait_for(sub_queue.get(), timeout=20.0)
+                        item = await asyncio.wait_for(sub_queue.get(), timeout=10.0)
                     except asyncio.TimeoutError:
-                        # Keep-alive comment for reverse proxies
+                        # Frequent keep-alive comment for reverse proxies (Render/Caddy/Next.js)
                         yield ": keep-alive\n\n"
                         if target_stream.done:
                             break
@@ -1160,6 +1542,7 @@ def create_app(
                     if ev_name in ("sync_complete", "sync_error"):
                         break
             finally:
+                # Browser disconnect ONLY unsubscribes — background sync task keeps running!
                 target_stream.unsubscribe(sub_queue)
 
         return StreamingResponse(
@@ -1171,6 +1554,146 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/api/sync/retry-failed")
+    async def sync_retry_failed(
+        body: RetryFailedRequest | None = None,
+        sess: dict[str, Any] = Depends(require_session),
+    ):
+        """Retries ONLY failed datasets (never re-fetching already-succeeded items)."""
+        _reject_demo_portal_action(sess)
+        roll = sess["roll_number"]
+        token_hash = sess["token_hash"]
+
+        throttle_rem, _ = await asyncio.to_thread(portal_runtime.get_global_throttle)
+        if throttle_rem > 0:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "portal_throttled",
+                    "message": f"The college portal is busy right now. Please wait {throttle_rem}s.",
+                    "retryAfter": throttle_rem,
+                },
+            )
+
+        requested = body.steps if body and body.steps else None
+        if requested is not None:
+            invalid = [s for s in requested if s not in STEP_LABEL_MAP]
+            if invalid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "invalid_step",
+                        "message": f"Unknown sync step(s): {', '.join(invalid)}",
+                    },
+                )
+            target_steps_list = requested
+        else:
+            cur_snap = await asyncio.to_thread(build_student_sync_status, db, roll)
+            target_steps_list = list(cur_snap["failedSteps"])
+
+        if not target_steps_list:
+            cur_snap = await asyncio.to_thread(build_student_sync_status, db, roll)
+            return {
+                "runId": cur_snap.get("runId"),
+                "mode": "retry_failed",
+                "syncOutcome": cur_snap["overallStatus"]
+                if cur_snap["overallStatus"] in ("success", "partly_synced", "failed")
+                else "success",
+                "lastSyncedAt": cur_snap.get("lastSyncedAt"),
+                "completedCount": cur_snap["completedCount"],
+                "totalCount": cur_snap["totalCount"],
+                "failedSteps": [],
+                "reauthRequired": False,
+                "datasets": cur_snap["datasets"],
+            }
+
+        lock_ttl = max(30, int(settings.sync_stale_timeout_seconds))
+        created_stream, _existing = await asyncio.to_thread(
+            portal_runtime.try_start_sync, roll, ttl_seconds=lock_ttl, mode="retry_failed"
+        )
+        if created_stream is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "sync_in_progress",
+                    "message": "A portal sync is already in progress for your account.",
+                },
+            )
+
+        portal_sessions: AsyncPortalSessions | PortalSessions | None = None
+        should_close = False
+        try:
+            portal_sessions, should_close = await _get_reusable_portal_sessions(sess)
+            init_steps = await asyncio.to_thread(
+                _build_initial_steps_state, db, roll, target_steps_list
+            )
+            await asyncio.to_thread(
+                db.create_sync_run,
+                run_id=created_stream.run_id,
+                roll_number=roll,
+                mode="retry_failed",
+                worker_id=portal_runtime.worker_id,
+                target_steps=target_steps_list,
+                steps=init_steps,
+            )
+
+            def _hb() -> None:
+                try:
+                    portal_runtime.renew_sync(created_stream, ttl_seconds=lock_ttl)
+                except Exception:
+                    pass
+
+            if isinstance(portal_sessions, AsyncPortalSessions):
+                summary = await asyncio.wait_for(
+                    async_execute_full_sync(
+                        db,
+                        portal_sessions,
+                        roll,
+                        emit=created_stream.publish,
+                        on_progress_heartbeat=_hb,
+                        target_steps=target_steps_list,
+                        relogin_fn=_make_consented_async_relogin(sess),
+                        on_sessions_rotated=lambda s: _persist_rotated_cookies_async(
+                            token_hash, s
+                        ),
+                        run_id=created_stream.run_id,
+                        mode="retry_failed",
+                        step_timeout_seconds=float(settings.sync_step_timeout_seconds),
+                    ),
+                    timeout=float(settings.portal_sync_timeout_seconds),
+                )
+            else:
+                summary = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        execute_full_sync,
+                        db,
+                        portal_sessions,
+                        roll,
+                        emit=created_stream.publish,
+                        on_progress_heartbeat=_hb,
+                        target_steps=target_steps_list,
+                        relogin_fn=_make_consented_sync_relogin(sess),
+                        on_sessions_rotated=lambda s: _persist_rotated_cookies_sync(
+                            token_hash, s
+                        ),
+                        run_id=created_stream.run_id,
+                        mode="retry_failed",
+                    ),
+                    timeout=float(settings.portal_sync_timeout_seconds),
+                )
+
+            if summary.get("reauthRequired"):
+                await asyncio.to_thread(live_sessions.remove, token_hash, roll_number=roll)
+            return summary
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _map_portal_exception(exc) from exc
+        finally:
+            if should_close and isinstance(portal_sessions, AsyncPortalSessions):
+                await portal_sessions.aclose()
+            await asyncio.to_thread(portal_runtime.finish_sync, created_stream)
 
     @app.get("/api/student/sync-content")
     def get_student_sync_content(sess: dict[str, Any] = Depends(require_session)):
@@ -1222,7 +1745,7 @@ def create_app(
 
         # Enforce 1 sync per student (even on single-step retry!)
         created_stream, _existing = await asyncio.to_thread(
-            portal_runtime.try_start_sync, roll, ttl_seconds=60
+            portal_runtime.try_start_sync, roll, ttl_seconds=60, mode="single"
         )
         if created_stream is None:
             raise HTTPException(
@@ -1238,14 +1761,65 @@ def create_app(
         try:
             portal_sessions, should_close = await _get_reusable_portal_sessions(sess)
             if isinstance(portal_sessions, AsyncPortalSessions):
-                return await asyncio.wait_for(
-                    async_retry_single_step(db, portal_sessions, roll, step_key),
-                    timeout=float(max(25, settings.portal_timeout_seconds + 15)),
+                res = await asyncio.wait_for(
+                    async_retry_single_step(
+                        db,
+                        portal_sessions,
+                        roll,
+                        step_key,
+                        relogin_fn=_make_consented_async_relogin(sess),
+                        on_sessions_rotated=lambda s: _persist_rotated_cookies_async(
+                            token_hash, s
+                        ),
+                    ),
+                    timeout=float(max(30, settings.sync_step_timeout_seconds)),
                 )
-            return await asyncio.wait_for(
-                asyncio.to_thread(retry_single_step, db, portal_sessions, roll, step_key),
-                timeout=float(max(25, settings.portal_timeout_seconds + 15)),
-            )
+            else:
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        retry_single_step,
+                        db,
+                        portal_sessions,
+                        roll,
+                        step_key,
+                        relogin_fn=_make_consented_sync_relogin(sess),
+                        on_sessions_rotated=lambda s: _persist_rotated_cookies_sync(
+                            token_hash, s
+                        ),
+                    ),
+                    timeout=float(max(30, settings.sync_step_timeout_seconds)),
+                )
+
+            # Sync latest sync_runs entry so `/api/sync/status` reflects the retried step immediately
+            latest = await asyncio.to_thread(db.get_latest_sync_run, roll)
+            if latest and latest["status"] != "running":
+                upd_steps = dict(latest["steps"] or {})
+                upd_steps[step_key] = {
+                    "key": step_key,
+                    "label": res["label"],
+                    "state": res["state"],
+                    "status": res["status"],
+                    "message": res.get("message"),
+                    "errorType": res.get("errorType"),
+                    "lastSyncedAt": res.get("lastSyncedAt"),
+                    "preservedCached": bool(res.get("preservedCached")),
+                }
+                new_failed = [
+                    k for k in ALL_STEP_KEYS if (upd_steps.get(k) or {}).get("state") == "error"
+                ]
+                new_outcome = compute_sync_outcome(len(new_failed), len(ALL_STEP_KEYS))
+                await asyncio.to_thread(
+                    db.finish_sync_run,
+                    latest["runId"],
+                    status=new_outcome,
+                    steps=upd_steps,
+                    failed_steps=new_failed,
+                    error_code=None if not new_failed else latest.get("errorCode"),
+                    error_message=None if not new_failed else latest.get("errorMessage"),
+                    pruned_simulations_count=latest.get("prunedSimulationsCount") or 0,
+                )
+                res["syncOutcome"] = new_outcome
+            return res
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

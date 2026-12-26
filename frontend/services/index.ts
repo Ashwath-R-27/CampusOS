@@ -23,7 +23,9 @@ import type {
   SimulatedAttendanceMark,
   SimulationHistoryEntry,
   StudentProfile,
+  SyncCompletePayload,
   SyncContentResponse,
+  SyncStatusResponse,
   SyncStepInfo,
   TimetableData,
   UserPreferences,
@@ -213,15 +215,43 @@ export async function getSyncSteps(): Promise<{ steps: Array<{ key: string; labe
   return apiFetch<{ steps: Array<{ key: string; label: string }> }>("/api/sync/steps");
 }
 
-export async function retrySyncStep(stepKey: string): Promise<SyncStepInfo & { lastSyncedAt: string }> {
-  return apiFetch<SyncStepInfo & { lastSyncedAt: string }>(
+export async function getSyncStatus(): Promise<SyncStatusResponse> {
+  return apiFetch<SyncStatusResponse>("/api/sync/status");
+}
+
+export async function retrySyncStep(
+  stepKey: string
+): Promise<SyncStepInfo & { lastSyncedAt: string; syncOutcome?: string }> {
+  return apiFetch<SyncStepInfo & { lastSyncedAt: string; syncOutcome?: string }>(
     `/api/sync/retry/${encodeURIComponent(stepKey)}`,
     { method: "POST" }
   );
 }
 
-export function getSyncStreamUrl(): string {
-  return "/api/sync/stream";
+export async function retryFailedSyncSteps(steps?: string[]): Promise<SyncCompletePayload> {
+  return apiFetch<SyncCompletePayload>("/api/sync/retry-failed", {
+    method: "POST",
+    body: JSON.stringify(steps && steps.length > 0 ? { steps } : {}),
+  });
+}
+
+export function getSyncStreamUrl(options?: {
+  mode?: "full" | "retry_failed" | "attach";
+  runId?: string | null;
+  steps?: string[];
+}): string {
+  const params = new URLSearchParams();
+  if (options?.mode && options.mode !== "full") {
+    params.set("mode", options.mode);
+  }
+  if (options?.runId) {
+    params.set("run_id", options.runId);
+  }
+  if (options?.steps && options.steps.length > 0) {
+    params.set("steps", options.steps.join(","));
+  }
+  const qs = params.toString();
+  return qs ? `/api/sync/stream?${qs}` : "/api/sync/stream";
 }
 
 export async function getSyncContent(): Promise<SyncContentResponse> {

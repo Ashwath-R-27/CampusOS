@@ -83,11 +83,17 @@ class Settings(BaseSettings):
     portal_request_delay_ms: int = 250
     portal_timeout_seconds: int = 20
     portal_login_timeout_seconds: int = 35
-    portal_sync_timeout_seconds: int = 120
+    portal_sync_timeout_seconds: int = 180
+    portal_max_retries: int = 3
+    portal_retry_base_delay_seconds: float = 0.5
     portal_max_connections: int = 20
     portal_connection_wait_timeout_seconds: float = 15.0
     portal_throttle_base_seconds: int = 30
     portal_throttle_max_seconds: int = 300
+    sync_step_timeout_seconds: int = 45
+    sync_heartbeat_interval_seconds: float = 5.0
+    sync_stale_timeout_seconds: float = 45.0
+    sync_recover_on_startup: bool = True
     courseplan_verify_ttl_hours: int = 24
 
     # Failed-login rate limits (ONLY failed passwords count; successes & network errors never count)

@@ -175,8 +175,102 @@ def extract_studzone1_student_header(soup: BeautifulSoup) -> dict[str, str]:
     return info
 
 
-def make_result(status: str, data: Any, message: str | None = None) -> dict[str, Any]:
+def make_result(
+    status: str,
+    data: Any,
+    message: str | None = None,
+    *,
+    error_type: str | None = None,
+    http_status: int | None = None,
+    page: str | None = None,
+    retries: int | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {"status": status, "data": data}
     if message:
         out["message"] = message
+    if error_type:
+        out["errorType"] = error_type
+    if http_status is not None:
+        out["httpStatus"] = http_status
+    if page is not None:
+        out["page"] = page
+    if retries is not None:
+        out["retries"] = retries
     return out
+
+
+_STALE_ASPNET_RE = re.compile(
+    r"(?:validation\s+of\s+viewstate\s+mac\s+failed|"
+    r"the\s+state\s+information\s+is\s+invalid\s+for\s+this\s+page|"
+    r"invalid\s+postback\s+or\s+callback\s+argument|"
+    r"unable\s+to\s+validate\s+data|"
+    r"the\s+required\s+anti-?forgery|"
+    r"anti-?forgery\s+token\s+(?:was\s+not\s+supplied|could\s+not\s+be\s+decrypted|validation\s+failed)|"
+    r"__requestverificationtoken\s+is\s+not\s+present)",
+    re.IGNORECASE,
+)
+
+_PORTAL_ERROR_PAGE_RE = re.compile(
+    r"(?:server\s+error\s+in\s+['\"][^'\"]*['\"]\s+application|"
+    r"runtime\s+error\s*</title>|"
+    r"<h1[^>]*>\s*server\s+error|"
+    r"object\s+reference\s+not\s+set\s+to\s+an\s+instance\s+of\s+an\s+object|"
+    r"an\s+unhandled\s+exception\s+occurred|"
+    r"http\s+error\s+(?:500|502|503|504)\b|"
+    r"\b502\s+bad\s+gateway\b|"
+    r"\b503\s+service\s+unavailable\b|"
+    r"\b504\s+gateway\s+time-?out\b|"
+    r"the\s+service\s+is\s+unavailable|"
+    r"site\s+(?:is\s+)?(?:currently\s+)?under\s+maintenance|"
+    r"database\s+connection\s+(?:failed|error)|"
+    r"sql\s+server\s+does\s+not\s+exist)",
+    re.IGNORECASE,
+)
+
+
+def detect_stale_aspnet_error(html: str) -> bool:
+    """Detects ASP.NET ViewState / EventValidation / AntiForgery token errors."""
+    if not html:
+        return False
+    return bool(_STALE_ASPNET_RE.search(html[:16384]))
+
+
+def detect_broken_html(html: str | None) -> tuple[str, str] | None:
+    """
+    Detects empty, ASP.NET/IIS error pages, or truncated/partial HTML responses.
+    Returns `(error_type, human_message)` if the page is broken, or `None` if structurally intact.
+    Safe on compact HTML fragments used in unit tests (never false-positives on partial test snippets).
+    """
+    if html is None or not str(html).strip():
+        return ("empty_page", "Portal returned an empty response.")
+
+    raw = str(html)
+    stripped = raw.strip()
+    low = stripped.lower()
+
+    if detect_stale_aspnet_error(stripped):
+        return ("stale_aspnet_fields", "Portal rejected stale ASP.NET page state.")
+
+    if _PORTAL_ERROR_PAGE_RE.search(stripped[:16384]):
+        return ("error_page", "Portal returned an error or maintenance page.")
+
+    # Truncated HTML checks:
+    # 1. Cut off right inside an unclosed HTML tag at the tail (e.g. "...<td>23Z301</td")
+    last_lt = stripped.rfind("<")
+    last_gt = stripped.rfind(">")
+    if last_lt > last_gt:
+        return ("partial_html", "Portal returned a truncated HTML response.")
+
+    # 2. Full HTML document (<html ...>) cut off before closing </html> / </body>
+    has_html_open = "<html" in low[:512]
+    has_html_close = "</html>" in low[-512:]
+    if has_html_open and not has_html_close:
+        return ("partial_html", "Portal returned an incomplete HTML document.")
+
+    # 3. Unclosed <table> inside a page that opened a table (classic mid-transfer disconnect)
+    open_tables = low.count("<table")
+    close_tables = low.count("</table>")
+    if open_tables > 0 and close_tables < open_tables:
+        return ("partial_html", "Portal returned a truncated HTML table.")
+
+    return None

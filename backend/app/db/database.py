@@ -46,6 +46,7 @@ from app.db.models import (
     simulation_history_table,
     student_sync_locks_table,
     students_table,
+    sync_runs_table,
     user_settings_table,
     year_academic_settings_table,
 )
@@ -715,6 +716,381 @@ class Database:
         )
         with self.connect() as conn:
             conn.execute(stmt)
+        return now
+
+    def save_profile_dataset_atomic(
+        self,
+        roll_number: str,
+        *,
+        status: str,
+        payload: dict[str, Any],
+        message: str | None = None,
+        dept_code: str | None = None,
+        portal_programme: str | None = None,
+        full_name: str | None = None,
+        batch: str | None = None,
+        joining_year: int | None = None,
+        current_semester: int | None = None,
+        year_of_study: int | None = None,
+        photo: tuple[bytes, str] | None = None,
+        clear_photo: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        """
+        Atomically saves department registration, student metadata, student photo,
+        and the `profile` dataset snapshot inside ONE PostgreSQL transaction.
+        """
+        now = utc_now_iso()
+        norm_roll = roll_number.strip().upper()
+        norm_dept = dept_code.strip().upper() if dept_code else None
+        out_payload = dict(payload)
+
+        with self.connect() as conn:
+            canonical_code = norm_dept
+            canonical_name: str | None = None
+
+            if norm_dept:
+                # Follow merge chain inside the same transaction
+                visited: set[str] = set()
+                cur = norm_dept
+                dept_row = None
+                while cur and cur not in visited:
+                    visited.add(cur)
+                    dept_row = conn.execute(
+                        select(departments_table).where(departments_table.c.code == cur)
+                    ).mappings().first()
+                    if not dept_row:
+                        break
+                    if dept_row["merged_into"]:
+                        cur = dept_row["merged_into"]
+                    else:
+                        break
+
+                if dept_row and not dept_row["merged_into"]:
+                    canonical_code = dept_row["code"]
+                    canonical_name = dept_row["name"]
+                else:
+                    cleaned_name = clean_portal_programme(portal_programme)
+                    if cleaned_name:
+                        conn.execute(
+                            self._upsert(departments_table)
+                            .values(
+                                code=norm_dept,
+                                name=cleaned_name,
+                                is_seeded=0,
+                                merged_into=None,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                            .on_conflict_do_nothing(index_elements=["code"])
+                        )
+                        re_row = conn.execute(
+                            select(departments_table).where(departments_table.c.code == norm_dept)
+                        ).mappings().first()
+                        if re_row and not re_row["merged_into"]:
+                            canonical_code = re_row["code"]
+                            canonical_name = re_row["name"]
+
+            if not canonical_name:
+                prog_val = out_payload.get("programme")
+                if isinstance(prog_val, str) and prog_val.lower() != "not yet published":
+                    canonical_name = prog_val
+
+            out_payload["departmentCode"] = canonical_code
+            out_payload["departmentName"] = canonical_name
+            if canonical_name:
+                out_payload["programme"] = canonical_name
+            for grp in out_payload.get("groups") or []:
+                if isinstance(grp, dict) and grp.get("id") == "academic":
+                    for fld in grp.get("fields") or []:
+                        if isinstance(fld, dict) and fld.get("label") == "Programme" and canonical_name:
+                            fld["value"] = canonical_name
+
+            # Preserve existing photo state if photo wasn't fetched AND we aren't clearing it
+            if photo is None and not clear_photo:
+                existing_photo_row = conn.execute(
+                    select(students_table.c.photo_bytes.is_not(None).label("has_photo")).where(
+                        students_table.c.roll_number == norm_roll
+                    )
+                ).mappings().first()
+                if existing_photo_row and existing_photo_row["has_photo"]:
+                    out_payload["hasPhoto"] = True
+                    out_payload["photoUrl"] = "/api/student/photo"
+
+            stu_stmt = self._upsert(students_table).values(
+                roll_number=norm_roll,
+                full_name=full_name,
+                programme=canonical_name,
+                batch=batch,
+                department_code=canonical_code,
+                joining_year=joining_year,
+                current_semester=current_semester,
+                year_of_study=year_of_study,
+                created_at=now,
+                updated_at=now,
+            )
+            stu_ex = stu_stmt.excluded
+            stu_stmt = stu_stmt.on_conflict_do_update(
+                index_elements=["roll_number"],
+                set_={
+                    "full_name": func.coalesce(stu_ex.full_name, students_table.c.full_name),
+                    "programme": func.coalesce(stu_ex.programme, students_table.c.programme),
+                    "batch": func.coalesce(stu_ex.batch, students_table.c.batch),
+                    "department_code": func.coalesce(
+                        stu_ex.department_code, students_table.c.department_code
+                    ),
+                    "joining_year": func.coalesce(
+                        stu_ex.joining_year, students_table.c.joining_year
+                    ),
+                    "current_semester": func.coalesce(
+                        stu_ex.current_semester, students_table.c.current_semester
+                    ),
+                    "year_of_study": func.coalesce(
+                        stu_ex.year_of_study, students_table.c.year_of_study
+                    ),
+                    "updated_at": stu_ex.updated_at,
+                },
+            )
+            conn.execute(stu_stmt)
+
+            if photo is not None:
+                conn.execute(
+                    update(students_table)
+                    .where(students_table.c.roll_number == norm_roll)
+                    .values(
+                        photo_bytes=photo[0],
+                        photo_content_type=photo[1],
+                        updated_at=now,
+                    )
+                )
+            elif clear_photo:
+                conn.execute(
+                    update(students_table)
+                    .where(students_table.c.roll_number == norm_roll)
+                    .values(photo_bytes=None, photo_content_type=None, updated_at=now)
+                )
+
+            ds_stmt = self._upsert(dataset_snapshots_table).values(
+                roll_number=norm_roll,
+                dataset_key="profile",
+                status=status,
+                payload_json=json.dumps(out_payload),
+                message=message,
+                fetched_at=now,
+            )
+            ds_ex = ds_stmt.excluded
+            ds_stmt = ds_stmt.on_conflict_do_update(
+                index_elements=["roll_number", "dataset_key"],
+                set_={
+                    "status": ds_ex.status,
+                    "payload_json": ds_ex.payload_json,
+                    "message": ds_ex.message,
+                    "fetched_at": ds_ex.fetched_at,
+                },
+            )
+            conn.execute(ds_stmt)
+
+        return now, out_payload
+
+    def save_attendance_dataset_atomic(
+        self,
+        roll_number: str,
+        *,
+        status: str,
+        payload: dict[str, Any],
+        message: str | None = None,
+        history_entry: dict[str, Any] | None = None,
+        course_lock_dates: dict[str, str] | None = None,
+        fallback_up_to: str | None = None,
+        preserve_fetched_at: bool = False,
+    ) -> tuple[str, int]:
+        """
+        Atomically saves the `attendance` dataset snapshot, deduplicated `attendance_history`,
+        and simulation pruning inside ONE PostgreSQL transaction.
+        """
+        now = utc_now_iso()
+        pruned = 0
+        with self.connect() as conn:
+            fetched_at_to_use = now
+            if preserve_fetched_at:
+                existing_row = conn.execute(
+                    select(dataset_snapshots_table.c.fetched_at).where(
+                        and_(
+                            dataset_snapshots_table.c.roll_number == roll_number,
+                            dataset_snapshots_table.c.dataset_key == "attendance",
+                        )
+                    )
+                ).mappings().first()
+                if existing_row and existing_row["fetched_at"]:
+                    fetched_at_to_use = str(existing_row["fetched_at"])
+
+            ds_stmt = self._upsert(dataset_snapshots_table).values(
+                roll_number=roll_number,
+                dataset_key="attendance",
+                status=status,
+                payload_json=json.dumps(payload),
+                message=message,
+                fetched_at=fetched_at_to_use,
+            )
+            ds_ex = ds_stmt.excluded
+            ds_stmt = ds_stmt.on_conflict_do_update(
+                index_elements=["roll_number", "dataset_key"],
+                set_={
+                    "status": ds_ex.status,
+                    "payload_json": ds_ex.payload_json,
+                    "message": ds_ex.message,
+                    "fetched_at": ds_ex.fetched_at,
+                },
+            )
+            conn.execute(ds_stmt)
+
+            if history_entry is not None:
+                last = conn.execute(
+                    select(
+                        attendance_history_table.c.updated_up_to,
+                        attendance_history_table.c.total_hours,
+                        attendance_history_table.c.present_hours,
+                        attendance_history_table.c.exemption_hours,
+                        attendance_history_table.c.absent_hours,
+                    )
+                    .where(attendance_history_table.c.roll_number == roll_number)
+                    .order_by(desc(attendance_history_table.c.id))
+                    .limit(1)
+                ).mappings().first()
+                if not (
+                    last
+                    and last["updated_up_to"] == history_entry["updated_up_to"]
+                    and last["total_hours"] == history_entry["total_hours"]
+                    and last["present_hours"] == history_entry["present_hours"]
+                    and last["exemption_hours"] == history_entry["exemption_hours"]
+                    and last["absent_hours"] == history_entry["absent_hours"]
+                ):
+                    conn.execute(
+                        attendance_history_table.insert().values(
+                            roll_number=roll_number,
+                            recorded_at=now,
+                            updated_up_to=history_entry["updated_up_to"],
+                            overall_percentage=history_entry["overall_pct"],
+                            overall_with_exemption_percentage=history_entry["overall_with_exemp_pct"],
+                            total_hours=history_entry["total_hours"],
+                            present_hours=history_entry["present_hours"],
+                            exemption_hours=history_entry["exemption_hours"],
+                            absent_hours=history_entry["absent_hours"],
+                            courses_json=json.dumps(history_entry["courses_summary"]),
+                        )
+                    )
+
+            if course_lock_dates or fallback_up_to:
+                norm_map = {
+                    str(code).strip().upper(): str(lock_date).strip()[:10]
+                    for code, lock_date in (course_lock_dates or {}).items()
+                    if str(code).strip() and str(lock_date or "").strip()
+                }
+                existing_sims = conn.execute(
+                    select(
+                        attendance_simulations_table.c.date_key,
+                        attendance_simulations_table.c.period,
+                        attendance_simulations_table.c.course_code,
+                    ).where(attendance_simulations_table.c.roll_number == roll_number)
+                ).mappings().all()
+                for row in existing_sims:
+                    code = str(row["course_code"] or "").strip().upper()
+                    lock_until = norm_map.get(code) or (fallback_up_to or "")
+                    if lock_until and str(row["date_key"]) <= lock_until:
+                        res = conn.execute(
+                            delete(attendance_simulations_table).where(
+                                and_(
+                                    attendance_simulations_table.c.roll_number == roll_number,
+                                    attendance_simulations_table.c.date_key == row["date_key"],
+                                    attendance_simulations_table.c.period == row["period"],
+                                )
+                            )
+                        )
+                        pruned += int(res.rowcount or 0)
+                if pruned > 0:
+                    conn.execute(
+                        simulation_history_table.insert().values(
+                            roll_number=roll_number,
+                            action="sync_pruned",
+                            detail_json=json.dumps(
+                                {
+                                    "prunedCount": pruned,
+                                    "updatedUpTo": fallback_up_to,
+                                    "perCourseLocks": len(norm_map),
+                                }
+                            ),
+                            created_at=now,
+                        )
+                    )
+
+        return fetched_at_to_use, pruned
+
+    def save_internal_marks_dataset_atomic(
+        self,
+        roll_number: str,
+        *,
+        status: str,
+        payload: Any,
+        message: str | None = None,
+        term_key: str | None = None,
+        term_label: str | None = None,
+        term_ca_pattern: str | None = None,
+        term_has_t3: bool = False,
+    ) -> str:
+        """
+        Atomically saves academic term CA-pattern auto-detection and `internal_marks`
+        snapshot inside ONE PostgreSQL transaction.
+        """
+        now = utc_now_iso()
+        with self.connect() as conn:
+            if term_key and term_ca_pattern in ("2ca", "3ca"):
+                existing_term = conn.execute(
+                    select(academic_term_settings_table.c.ca_pattern).where(
+                        academic_term_settings_table.c.term_key == term_key
+                    )
+                ).mappings().first()
+                if existing_term is None or (
+                    term_has_t3 and existing_term["ca_pattern"] != "3ca"
+                ):
+                    pattern_to_save = "3ca" if term_has_t3 else term_ca_pattern
+                    t_stmt = self._upsert(academic_term_settings_table).values(
+                        term_key=term_key,
+                        label=term_label or term_key,
+                        ca_pattern=pattern_to_save,
+                        updated_by="portal_auto",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    t_ex = t_stmt.excluded
+                    t_stmt = t_stmt.on_conflict_do_update(
+                        index_elements=["term_key"],
+                        set_={
+                            "label": t_ex.label,
+                            "ca_pattern": t_ex.ca_pattern,
+                            "updated_by": t_ex.updated_by,
+                            "updated_at": t_ex.updated_at,
+                        },
+                    )
+                    conn.execute(t_stmt)
+
+            ds_stmt = self._upsert(dataset_snapshots_table).values(
+                roll_number=roll_number,
+                dataset_key="internal_marks",
+                status=status,
+                payload_json=json.dumps(payload),
+                message=message,
+                fetched_at=now,
+            )
+            ds_ex = ds_stmt.excluded
+            ds_stmt = ds_stmt.on_conflict_do_update(
+                index_elements=["roll_number", "dataset_key"],
+                set_={
+                    "status": ds_ex.status,
+                    "payload_json": ds_ex.payload_json,
+                    "message": ds_ex.message,
+                    "fetched_at": ds_ex.fetched_at,
+                },
+            )
+            conn.execute(ds_stmt)
         return now
 
     def get_dataset(self, roll_number: str, dataset_key: str) -> dict[str, Any] | None:
@@ -1837,6 +2213,14 @@ class Database:
                 ).rowcount
                 or 0
             )
+            deleted_counts["sync_runs"] = int(
+                conn.execute(
+                    delete(sync_runs_table).where(
+                        sync_runs_table.c.roll_number == norm_roll
+                    )
+                ).rowcount
+                or 0
+            )
             deleted_counts["student_sync_locks"] = int(
                 conn.execute(
                     delete(student_sync_locks_table).where(
@@ -2266,3 +2650,255 @@ class Database:
         )
         with self.connect() as conn:
             conn.execute(stmt)
+
+    # --- Persisted Sync Runs & Stuck-Sync Recovery (Disconnect / Restart Resilient) ---
+
+    @staticmethod
+    def _serialize_sync_run(row: Any) -> dict[str, Any]:
+        return {
+            "runId": row["run_id"],
+            "rollNumber": row["roll_number"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "workerId": row["worker_id"],
+            "targetSteps": json.loads(row["target_steps_json"] or "[]"),
+            "steps": json.loads(row["steps_json"] or "{}"),
+            "failedSteps": json.loads(row["failed_steps_json"] or "[]"),
+            "errorCode": row["error_code"],
+            "errorMessage": row["error_message"],
+            "prunedSimulationsCount": int(row["pruned_simulations_count"] or 0),
+            "startedAt": row["started_at"],
+            "heartbeatAt": float(row["heartbeat_at"] or 0.0),
+            "finishedAt": row["finished_at"],
+        }
+
+    def create_sync_run(
+        self,
+        *,
+        run_id: str,
+        roll_number: str,
+        mode: str,
+        worker_id: str,
+        target_steps: list[str],
+        steps: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        norm_roll = roll_number.strip().upper()
+        now_iso = utc_now_iso()
+        now_ts = time.time()
+        with self.connect() as conn:
+            conn.execute(
+                sync_runs_table.insert().values(
+                    run_id=run_id,
+                    roll_number=norm_roll,
+                    mode=mode,
+                    status="running",
+                    worker_id=worker_id,
+                    target_steps_json=json.dumps(target_steps),
+                    steps_json=json.dumps(steps),
+                    failed_steps_json="[]",
+                    error_code=None,
+                    error_message=None,
+                    pruned_simulations_count=0,
+                    started_at=now_iso,
+                    heartbeat_at=now_ts,
+                    finished_at=None,
+                )
+            )
+            row = conn.execute(
+                select(sync_runs_table).where(sync_runs_table.c.run_id == run_id)
+            ).mappings().first()
+            return self._serialize_sync_run(row)
+
+    def update_sync_run_progress(
+        self,
+        run_id: str,
+        *,
+        steps: dict[str, dict[str, Any]],
+        failed_steps: list[str],
+        heartbeat_at: float | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                update(sync_runs_table)
+                .where(sync_runs_table.c.run_id == run_id)
+                .values(
+                    steps_json=json.dumps(steps),
+                    failed_steps_json=json.dumps(failed_steps),
+                    heartbeat_at=float(heartbeat_at if heartbeat_at is not None else time.time()),
+                )
+            )
+
+    def heartbeat_sync_run(self, run_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                update(sync_runs_table)
+                .where(
+                    and_(
+                        sync_runs_table.c.run_id == run_id,
+                        sync_runs_table.c.status == "running",
+                    )
+                )
+                .values(heartbeat_at=time.time())
+            )
+
+    def finish_sync_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        steps: dict[str, dict[str, Any]],
+        failed_steps: list[str],
+        error_code: str | None = None,
+        error_message: str | None = None,
+        pruned_simulations_count: int = 0,
+    ) -> None:
+        now_iso = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                update(sync_runs_table)
+                .where(sync_runs_table.c.run_id == run_id)
+                .values(
+                    status=status,
+                    steps_json=json.dumps(steps),
+                    failed_steps_json=json.dumps(failed_steps),
+                    error_code=error_code,
+                    error_message=error_message,
+                    pruned_simulations_count=int(pruned_simulations_count or 0),
+                    heartbeat_at=time.time(),
+                    finished_at=now_iso,
+                )
+            )
+
+    def get_sync_run(
+        self, run_id: str, *, roll_number: str | None = None
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            stmt = select(sync_runs_table).where(sync_runs_table.c.run_id == run_id)
+            if roll_number:
+                stmt = stmt.where(sync_runs_table.c.roll_number == roll_number.strip().upper())
+            row = conn.execute(stmt).mappings().first()
+            return self._serialize_sync_run(row) if row else None
+
+    def get_latest_sync_run(self, roll_number: str) -> dict[str, Any] | None:
+        norm_roll = roll_number.strip().upper()
+        with self.connect() as conn:
+            row = conn.execute(
+                select(sync_runs_table)
+                .where(sync_runs_table.c.roll_number == norm_roll)
+                .order_by(desc(sync_runs_table.c.started_at))
+                .limit(1)
+            ).mappings().first()
+            return self._serialize_sync_run(row) if row else None
+
+    def recover_stuck_sync_runs(
+        self,
+        *,
+        stale_seconds: float = 45.0,
+        recover_all_running: bool = False,
+        exclude_worker_id: str | None = None,
+    ) -> int:
+        """
+        Recovers sync runs and sync locks left stuck by a server restart or worker crash.
+        - When `recover_all_running=True` (used on single-instance server startup), recovers every
+          previously running sync from any prior worker and clears orphaned `student_sync_locks`.
+        - Otherwise recovers runs whose heartbeat is older than `stale_seconds` and expired locks.
+        """
+        now_ts = time.time()
+        cutoff = now_ts - max(5.0, float(stale_seconds))
+        now_iso = utc_now_iso()
+        recovered = 0
+
+        with self.connect() as conn:
+            conds = [sync_runs_table.c.status == "running"]
+            if recover_all_running:
+                if exclude_worker_id:
+                    conds.append(sync_runs_table.c.worker_id != exclude_worker_id)
+            else:
+                conds.append(sync_runs_table.c.heartbeat_at <= cutoff)
+
+            stuck_rows = conn.execute(
+                select(sync_runs_table).where(and_(*conds))
+            ).mappings().all()
+
+            for row in stuck_rows:
+                steps: dict[str, dict[str, Any]] = json.loads(row["steps_json"] or "{}")
+                target_steps: list[str] = json.loads(row["target_steps_json"] or "[]")
+                succeeded_count = 0
+                failed_keys: list[str] = []
+
+                for k, st in steps.items():
+                    if not isinstance(st, dict):
+                        continue
+                    cur_state = st.get("state")
+                    if cur_state in ("pending", "running"):
+                        st["state"] = "error"
+                        st["status"] = "error"
+                        st["errorType"] = "server_restarted"
+                        st["message"] = "Sync interrupted by a server restart. Retry to refresh."
+                        failed_keys.append(k)
+                    elif cur_state == "error":
+                        failed_keys.append(k)
+                    elif cur_state in ("done", "not_published"):
+                        succeeded_count += 1
+
+                # Ensure every targeted step not in steps is marked failed
+                for k in target_steps:
+                    if k not in steps:
+                        steps[k] = {
+                            "key": k,
+                            "state": "error",
+                            "status": "error",
+                            "errorType": "server_restarted",
+                            "message": "Sync interrupted by a server restart. Retry to refresh.",
+                        }
+                        failed_keys.append(k)
+
+                final_outcome = "partly_synced" if succeeded_count > 0 else "failed"
+                legacy_status = "partial" if succeeded_count > 0 else "portal_unavailable"
+                err_msg = (
+                    "Previous sync was interrupted by a server restart. "
+                    "Completed datasets were saved; retry the remaining items."
+                )
+
+                conn.execute(
+                    update(sync_runs_table)
+                    .where(sync_runs_table.c.run_id == row["run_id"])
+                    .values(
+                        status=final_outcome,
+                        steps_json=json.dumps(steps),
+                        failed_steps_json=json.dumps(sorted(set(failed_keys))),
+                        error_code="server_restarted",
+                        error_message=err_msg,
+                        finished_at=now_iso,
+                    )
+                )
+                conn.execute(
+                    delete(student_sync_locks_table).where(
+                        student_sync_locks_table.c.roll_number == row["roll_number"]
+                    )
+                )
+                conn.execute(
+                    update(students_table)
+                    .where(students_table.c.roll_number == row["roll_number"])
+                    .values(
+                        last_sync_status=legacy_status,
+                        last_sync_error=err_msg,
+                        last_sync_attempted_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+                recovered += 1
+
+            # Also clear orphaned or expired sync locks
+            if recover_all_running:
+                res = conn.execute(delete(student_sync_locks_table))
+                if not recovered and (res.rowcount or 0) > 0:
+                    recovered += int(res.rowcount or 0)
+            else:
+                conn.execute(
+                    delete(student_sync_locks_table).where(
+                        student_sync_locks_table.c.expires_at <= now_ts
+                    )
+                )
+
+        return recovered

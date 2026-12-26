@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
 
@@ -86,6 +87,19 @@ SZ2_LOGIN_HTML = """<!doctype html><html><body>
 </body></html>"""
 
 
+class FaultConfigPayload(BaseModel):
+    slow_rate: float = 0.0
+    slow_delay_ms: int = 0
+    timeout_rate: float = 0.0
+    timeout_delay_ms: int = 3500
+    error_5xx_rate: float = 0.0
+    drop_conn_rate: float = 0.0
+    expire_session_rate: float = 0.0
+    broken_page_rate: float = 0.0
+    stale_viewstate_rate: float = 0.0
+    seed: int | None = None
+
+
 def create_fake_portal_app() -> FastAPI:
     app = FastAPI(title="CampusOS Fake Portal (Load Test Only)")
 
@@ -126,16 +140,51 @@ def create_fake_portal_app() -> FastAPI:
         "throttleRetryAfter": 15,
         "forceDown": False,
         "extraDelayMs": 0,
+        "faultsInjected": {
+            "slow": 0,
+            "timeout": 0,
+            "error_5xx": 0,
+            "dropped_conn": 0,
+            "expired_session": 0,
+            "broken_page": 0,
+            "stale_viewstate": 0,
+        },
     }
+    fault_config: dict[str, Any] = {
+        "slow_rate": 0.0,
+        "slow_delay_ms": 0,
+        "timeout_rate": 0.0,
+        "timeout_delay_ms": 3500,
+        "error_5xx_rate": 0.0,
+        "drop_conn_rate": 0.0,
+        "expire_session_rate": 0.0,
+        "broken_page_rate": 0.0,
+        "stale_viewstate_rate": 0.0,
+        "seed": None,
+    }
+    fault_rng = random.Random()
+    stale_viewstate_fired: set[str] = set()
 
     @app.middleware("http")
     async def track_and_delay(request: Request, call_next):
         path = request.url.path
-        if path in ("/health", "/metrics", "/metrics/reset", "/control/throttle", "/control/mode"):
+        if path in (
+            "/health",
+            "/metrics",
+            "/metrics/reset",
+            "/control/throttle",
+            "/control/mode",
+            "/control/faults",
+            "/control/expire-sessions",
+        ):
             return await call_next(request)
 
         is_sz2 = path.startswith("/studzone2")
         is_sz1 = path.startswith("/studzone") and not is_sz2
+        is_dataset_req = (
+            path not in ("/studzone", "/studzone/", "/studzone2", "/studzone2/")
+            and request.method.upper() == "GET"
+        )
 
         metrics["activeRequests"] += 1
         metrics["totalRequests"] += 1
@@ -166,6 +215,73 @@ def create_fake_portal_app() -> FastAPI:
                     content={"detail": "Fake portal rate limit simulated."},
                     headers={"Retry-After": str(rem)},
                 )
+
+            # Chaos fault injection on dataset GETs (controlled exclusively by /control/faults)
+            if is_dataset_req:
+                # 1a. Slow response simulation (succeeds slowly)
+                if fault_config["slow_rate"] > 0 and fault_rng.random() < fault_config["slow_rate"]:
+                    metrics["faultsInjected"]["slow"] += 1
+                    await asyncio.sleep(max(0.05, fault_config["slow_delay_ms"] / 1000.0))
+
+                # 1b. Hard timeout simulation (exceeds client timeout)
+                if fault_config["timeout_rate"] > 0 and fault_rng.random() < fault_config["timeout_rate"]:
+                    metrics["faultsInjected"]["timeout"] += 1
+                    await asyncio.sleep(max(0.5, fault_config["timeout_delay_ms"] / 1000.0))
+
+                # 2. Dropped TCP connection / incomplete chunked transfer simulation
+                if fault_config["drop_conn_rate"] > 0 and fault_rng.random() < fault_config["drop_conn_rate"]:
+                    metrics["faultsInjected"]["dropped_conn"] += 1
+
+                    async def _abrupt_drop():
+                        yield b"<html><body><table><tr><td>partial"
+                        raise RuntimeError("Simulated mid-stream TCP connection drop")
+
+                    return StreamingResponse(_abrupt_drop(), media_type="text/html")
+
+                # 3. Temporary 500/502/503/504 server error simulation
+                if fault_config["error_5xx_rate"] > 0 and fault_rng.random() < fault_config["error_5xx_rate"]:
+                    metrics["faultsInjected"]["error_5xx"] += 1
+                    code = fault_rng.choice((500, 502, 503, 504))
+                    return HTMLResponse(
+                        status_code=code,
+                        content=f"<html><body><h1>HTTP Error {code}</h1></body></html>",
+                    )
+
+                # 4. Mid-sync expired session simulation (invalidates cookie on portal side)
+                if (
+                    (is_sz1 or is_sz2)
+                    and fault_config["expire_session_rate"] > 0
+                    and fault_rng.random() < fault_config["expire_session_rate"]
+                ):
+                    tok1 = request.cookies.get("SZ1_SESSION")
+                    tok2 = request.cookies.get("SZ2_SESSION")
+                    if is_sz1 and tok1 and tok1 in sz1_sessions:
+                        sz1_sessions.pop(tok1, None)
+                        metrics["faultsInjected"]["expired_session"] += 1
+                    elif is_sz2 and tok2 and tok2 in sz2_sessions:
+                        sz2_sessions.pop(tok2, None)
+                        metrics["faultsInjected"]["expired_session"] += 1
+
+                # 5. Broken / partial / error / changed HTML page served as HTTP 200
+                if fault_config["broken_page_rate"] > 0 and fault_rng.random() < fault_config["broken_page_rate"]:
+                    metrics["faultsInjected"]["broken_page"] += 1
+                    if path == "/api/calendar/":
+                        return Response(content=b'{"not_a_list": true}', media_type="application/json")
+                    broken_kind = fault_rng.choice(("ysod", "truncated", "empty", "changed"))
+                    if broken_kind == "ysod":
+                        return HTMLResponse(
+                            "<html><title>Runtime Error</title><body><h1>Server Error in '/studzone' Application.</h1><p>Object reference not set to an instance of an object.</p></body></html>"
+                        )
+                    if broken_kind == "truncated":
+                        return HTMLResponse(
+                            "<html><body><table id='example'><tbody><tr><td>23Z301</td><td>48</td"
+                        )
+                    if broken_kind == "empty":
+                        return HTMLResponse("")
+                    return HTMLResponse(
+                        "<html><body><h1>Portal Maintenance v9</h1><p>Unexpected layout redesign without expected tables.</p></body></html>"
+                    )
+
             if max_ms > 0:
                 delay = random.uniform(min_ms, max_ms) / 1000.0
                 await asyncio.sleep(delay)
@@ -210,9 +326,52 @@ def create_fake_portal_app() -> FastAPI:
         metrics["throttleUntil"] = 0.0
         metrics["forceDown"] = False
         metrics["extraDelayMs"] = 0
+        metrics["faultsInjected"] = {
+            "slow": 0,
+            "timeout": 0,
+            "error_5xx": 0,
+            "dropped_conn": 0,
+            "expired_session": 0,
+            "broken_page": 0,
+            "stale_viewstate": 0,
+        }
+        fault_config.update(
+            {
+                "slow_rate": 0.0,
+                "slow_delay_ms": 0,
+                "timeout_rate": 0.0,
+                "timeout_delay_ms": 3500,
+                "error_5xx_rate": 0.0,
+                "drop_conn_rate": 0.0,
+                "expire_session_rate": 0.0,
+                "broken_page_rate": 0.0,
+                "stale_viewstate_rate": 0.0,
+                "seed": None,
+            }
+        )
+        stale_viewstate_fired.clear()
         sz1_sessions.clear()
         sz2_sessions.clear()
         return {"ok": True}
+
+    @app.post("/control/faults")
+    async def configure_faults(body: FaultConfigPayload):
+        fault_config.update(body.model_dump())
+        if body.seed is not None:
+            fault_rng.seed(body.seed)
+        stale_viewstate_fired.clear()
+        return {"ok": True, "faults": fault_config}
+
+    @app.post("/control/expire-sessions")
+    async def expire_all_sessions(portal: str = "both"):
+        expired = 0
+        if portal in ("both", "sz1"):
+            expired += len(sz1_sessions)
+            sz1_sessions.clear()
+        if portal in ("both", "sz2"):
+            expired += len(sz2_sessions)
+            sz2_sessions.clear()
+        return {"ok": True, "expired": expired}
 
     @app.post("/control/throttle")
     async def trigger_throttle(seconds: int = 15):
@@ -331,6 +490,18 @@ def create_fake_portal_app() -> FastAPI:
     ):
         metrics["sz2LoginPosts"] += 1
         roll = txtusercheck.strip().upper()
+        if (
+            fault_config["stale_viewstate_rate"] > 0
+            and roll
+            and roll not in stale_viewstate_fired
+            and fault_rng.random() < fault_config["stale_viewstate_rate"]
+        ):
+            stale_viewstate_fired.add(roll)
+            metrics["faultsInjected"]["stale_viewstate"] += 1
+            return HTMLResponse(
+                status_code=500,
+                content="<html><title>Validation of viewstate MAC failed.</title><body>Server Error in '/studzone2' Application. Validation of viewstate MAC failed.</body></html>",
+            )
         if not roll or txtpwdcheck != valid_password_for_roll(roll):
             return HTMLResponse(SZ2_LOGIN_HTML.format(error="<p>Invalid credentials</p>"))
         token = secrets.token_hex(16)
