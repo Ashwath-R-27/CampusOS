@@ -6,12 +6,12 @@ import type {
   AttendanceHistoryPoint,
   AuditLogEntry,
   AuthSession,
+  AutoSyncResponse,
   CampusEvent,
   CoursePlanStatus,
   CoursesData,
   DepartmentRecord,
-  ExamEntry,
-  ExamSeatingEntry,
+  ExamsServicePayload,
   HolidayEffectOption,
   HolidayEntry,
   HolidaysPayload,
@@ -19,6 +19,7 @@ import type {
   LoginPayload,
   PublicConfig,
   ResultsData,
+  SeatingServicePayload,
   ServicePayload,
   SimulatedAttendanceMark,
   SimulationHistoryEntry,
@@ -33,20 +34,41 @@ import type {
 
 /**
  * Service layer — the ONLY gateway the frontend uses to talk to the backend API.
- * All requests use same-origin `/api/*` proxied to FastAPI with HttpOnly cookies.
+ * Uses same-origin `/api/*` (Vercel proxy) by default, or optional same-site
+ * subdomain `NEXT_PUBLIC_API_BASE_URL` (e.g. `https://api.yourdomain.com`) with HttpOnly cookies.
  */
+
+const CONFIGURED_API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
+
+export function resolveApiUrl(path: string): string {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  if (!CONFIGURED_API_BASE) return path;
+  return path.startsWith("/") ? `${CONFIGURED_API_BASE}${path}` : `${CONFIGURED_API_BASE}/${path}`;
+}
 
 export class ApiError extends Error {
   status: number;
   code: string;
   retryAfter?: number;
+  cooldownUntil?: string | null;
+  passwordChangedRequired?: boolean;
 
-  constructor(message: string, status: number, code = "api_error", retryAfter?: number) {
+  constructor(
+    message: string,
+    status: number,
+    code = "api_error",
+    retryAfter?: number,
+    cooldownUntil?: string | null,
+    passwordChangedRequired?: boolean
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
+    this.cooldownUntil = cooldownUntil;
+    this.passwordChangedRequired = passwordChangedRequired;
   }
 }
 
@@ -73,7 +95,7 @@ export function clearCachedCsrfToken(): void {
 async function fetchFreshCsrfToken(): Promise<string | null> {
   cachedCsrfToken = null;
   try {
-    const res = await fetch("/api/auth/csrf", {
+    const res = await fetch(resolveApiUrl("/api/auth/csrf"), {
       credentials: "include",
       cache: "no-store",
     });
@@ -111,7 +133,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, allowCsrfRetry 
     }
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     credentials: "include",
     ...init,
     headers: {
@@ -126,6 +148,8 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, allowCsrfRetry 
     let message = `Request failed (${res.status})`;
     let code = "api_error";
     let retryAfter: number | undefined;
+    let cooldownUntil: string | null | undefined;
+    let passwordChangedRequired: boolean | undefined;
     try {
       const errBody = await res.json();
       const detail = errBody?.detail ?? errBody;
@@ -135,6 +159,8 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, allowCsrfRetry 
         message = detail.message || message;
         code = detail.code || code;
         retryAfter = detail.retryAfter;
+        cooldownUntil = detail.cooldownUntil ?? null;
+        passwordChangedRequired = Boolean(detail.passwordChangedRequired);
       }
     } catch {
       // Ignore JSON parse errors on non-JSON error pages
@@ -158,7 +184,14 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, allowCsrfRetry 
       }
     }
 
-    throw new ApiError(message, res.status, code, retryAfter);
+    throw new ApiError(
+      message,
+      res.status,
+      code,
+      retryAfter,
+      cooldownUntil,
+      passwordChangedRequired
+    );
   }
 
   return (await res.json()) as T;
@@ -185,15 +218,38 @@ export async function loginDemo(): Promise<AuthSession> {
   });
 }
 
-export async function reauthStudent(password: string): Promise<{ ok: boolean; rollNumber: string }> {
-  return apiFetch<{ ok: boolean; rollNumber: string }>("/api/auth/reauth", {
+export async function reauthStudent(
+  password: string,
+  storeCredentialForResync?: boolean
+): Promise<{
+  ok: boolean;
+  rollNumber: string;
+  hasStoredCredential?: boolean;
+  passwordChangedRequired?: boolean;
+}> {
+  const payload: { password: string; storeCredentialForResync?: boolean } = { password };
+  if (typeof storeCredentialForResync === "boolean") {
+    payload.storeCredentialForResync = storeCredentialForResync;
+  }
+  return apiFetch<{
+    ok: boolean;
+    rollNumber: string;
+    hasStoredCredential?: boolean;
+    passwordChangedRequired?: boolean;
+  }>("/api/auth/reauth", {
     method: "POST",
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(payload),
   });
 }
 
 export async function logoutStudent(): Promise<{ ok: boolean }> {
   return apiFetch<{ ok: boolean }>("/api/auth/logout", {
+    method: "POST",
+  });
+}
+
+export async function logoutAllDevices(): Promise<{ ok: boolean; revokedSessions: number }> {
+  return apiFetch<{ ok: boolean; revokedSessions: number }>("/api/auth/logout-all", {
     method: "POST",
   });
 }
@@ -219,13 +275,34 @@ export async function getSyncStatus(): Promise<SyncStatusResponse> {
   return apiFetch<SyncStatusResponse>("/api/sync/status");
 }
 
+export async function triggerAutoSync(): Promise<AutoSyncResponse> {
+  return apiFetch<AutoSyncResponse>("/api/sync/auto", {
+    method: "POST",
+  });
+}
+
 export async function retrySyncStep(
   stepKey: string
-): Promise<SyncStepInfo & { lastSyncedAt: string; syncOutcome?: string }> {
-  return apiFetch<SyncStepInfo & { lastSyncedAt: string; syncOutcome?: string }>(
-    `/api/sync/retry/${encodeURIComponent(stepKey)}`,
-    { method: "POST" }
-  );
+): Promise<
+  SyncStepInfo & {
+    lastSyncedAt: string;
+    syncOutcome?: string;
+    manualSyncCooldownSeconds?: number;
+    manualSyncCooldownUntil?: string | null;
+    failedRetryCooldownSeconds?: number;
+    failedRetryCooldownUntil?: string | null;
+  }
+> {
+  return apiFetch<
+    SyncStepInfo & {
+      lastSyncedAt: string;
+      syncOutcome?: string;
+      manualSyncCooldownSeconds?: number;
+      manualSyncCooldownUntil?: string | null;
+      failedRetryCooldownSeconds?: number;
+      failedRetryCooldownUntil?: string | null;
+    }
+  >(`/api/sync/retry/${encodeURIComponent(stepKey)}`, { method: "POST" });
 }
 
 export async function retryFailedSyncSteps(steps?: string[]): Promise<SyncCompletePayload> {
@@ -251,7 +328,7 @@ export function getSyncStreamUrl(options?: {
     params.set("steps", options.steps.join(","));
   }
   const qs = params.toString();
-  return qs ? `/api/sync/stream?${qs}` : "/api/sync/stream";
+  return resolveApiUrl(qs ? `/api/sync/stream?${qs}` : "/api/sync/stream");
 }
 
 export async function getSyncContent(): Promise<SyncContentResponse> {
@@ -269,7 +346,7 @@ export async function getCourses(): Promise<ServicePayload<CoursesData>> {
 }
 
 export function getCoursePlanPdfUrl(courseCode: string): string {
-  return `/api/student/courses/${encodeURIComponent(courseCode)}/plan`;
+  return resolveApiUrl(`/api/student/courses/${encodeURIComponent(courseCode)}/plan`);
 }
 
 export async function checkCoursePlanPdf(courseCode: string): Promise<{
@@ -332,12 +409,12 @@ export async function getInternalMarks(): Promise<ServicePayload<InternalMarksDa
   return apiFetch<ServicePayload<InternalMarksData>>("/api/student/internal-marks");
 }
 
-export async function getExams(): Promise<ServicePayload<ExamEntry[]>> {
-  return apiFetch<ServicePayload<ExamEntry[]>>("/api/student/exams");
+export async function getExams(): Promise<ExamsServicePayload> {
+  return apiFetch<ExamsServicePayload>("/api/student/exams");
 }
 
-export async function getSeating(): Promise<ServicePayload<ExamSeatingEntry[]>> {
-  return apiFetch<ServicePayload<ExamSeatingEntry[]>>("/api/student/seating");
+export async function getSeating(): Promise<SeatingServicePayload> {
+  return apiFetch<SeatingServicePayload>("/api/student/seating");
 }
 
 export async function getResults(): Promise<ServicePayload<ResultsData>> {
@@ -376,7 +453,7 @@ export async function saveServerSettings(
 }
 
 export function getExportDataUrl(): string {
-  return "/api/student/export";
+  return resolveApiUrl("/api/student/export");
 }
 
 export async function deleteMyData(): Promise<{ deleted: boolean }> {
@@ -389,8 +466,19 @@ export const deleteMyAccount = deleteMyData;
 
 // --- Student Events ---
 
+function normalizeEventUrls(ev: CampusEvent): CampusEvent {
+  return {
+    ...ev,
+    posterUrl: ev.posterUrl ? resolveApiUrl(ev.posterUrl) : ev.posterUrl,
+  };
+}
+
 export async function getStudentEvents(): Promise<ServicePayload<CampusEvent[]>> {
-  return apiFetch<ServicePayload<CampusEvent[]>>("/api/student/events");
+  const res = await apiFetch<ServicePayload<CampusEvent[]>>("/api/student/events");
+  return {
+    ...res,
+    data: Array.isArray(res.data) ? res.data.map(normalizeEventUrls) : res.data,
+  };
 }
 
 // --- Admin Auth ---
@@ -433,7 +521,7 @@ export async function adminChangePassword(
 
 export async function adminListEvents(): Promise<CampusEvent[]> {
   const res = await apiFetch<{ events: CampusEvent[] }>("/api/admin/events");
-  return res.events ?? [];
+  return (res.events ?? []).map(normalizeEventUrls);
 }
 
 export async function adminCreateEvent(form: FormData): Promise<CampusEvent> {
@@ -441,7 +529,7 @@ export async function adminCreateEvent(form: FormData): Promise<CampusEvent> {
     method: "POST",
     body: form,
   });
-  return res.event;
+  return normalizeEventUrls(res.event);
 }
 
 export async function adminUpdateEvent(eventId: number, form: FormData): Promise<CampusEvent> {
@@ -449,7 +537,7 @@ export async function adminUpdateEvent(eventId: number, form: FormData): Promise
     method: "PUT",
     body: form,
   });
-  return res.event;
+  return normalizeEventUrls(res.event);
 }
 
 export async function adminDeleteEvent(eventId: number): Promise<{ deleted: boolean }> {

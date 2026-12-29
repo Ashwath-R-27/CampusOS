@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
@@ -100,6 +100,22 @@ class FaultConfigPayload(BaseModel):
     seed: int | None = None
 
 
+class ExpirePathRule(BaseModel):
+    path: str
+    roll: str | None = None
+    remaining: int = 1
+    ora_500: bool = False
+
+
+class PasswordOverridePayload(BaseModel):
+    roll: str
+    password: str | None = None
+
+
+class ExamTimetableModePayload(BaseModel):
+    mode: str = "published"
+
+
 def create_fake_portal_app() -> FastAPI:
     app = FastAPI(title="CampusOS Fake Portal (Load Test Only)")
 
@@ -116,7 +132,12 @@ def create_fake_portal_app() -> FastAPI:
         "sz1_ca_marks": _load_fixture("sz1_ca_marks.html"),
         "sz1_ca_marks_oe": _load_fixture("sz1_ca_marks_oe_empty.html"),
         "sz2_grades": _load_fixture("sz2_grades.html"),
+        "sz2_menu": _load_fixture("sz2_menu.html"),
         "sz2_exam_timetable": _load_fixture("sz2_exam_timetable.html"),
+        "sz2_exam_timetable_unpublished": _load_fixture("sz2_exam_timetable_unpublished.html"),
+        "sz2_exam_timetable_notice": _load_fixture("sz2_exam_timetable_notice.html"),
+        "sz2_login_redirect": _load_fixture("sz2_login_redirect.html"),
+        "sz2_server_error": _load_fixture("sz2_server_error.html"),
         "sz2_seating": _load_fixture("sz2_seating_populated.html"),
         "sz2_exam_result": _load_fixture("sz2_exam_result.html"),
         "academic_schedule": _load_fixture("academic_schedule.json"),
@@ -124,6 +145,15 @@ def create_fake_portal_app() -> FastAPI:
 
     sz1_sessions: dict[str, str] = {}
     sz2_sessions: dict[str, str] = {}
+    sz2_menu_visited: set[str] = set()
+    exam_tt_state: dict[str, Any] = {
+        "mode": "published",
+        "lastReferer": None,
+        "noticePostCount": 0,
+    }
+    password_overrides: dict[str, str] = {}
+    expire_path_rules: list[dict[str, Any]] = []
+    active_per_student_portal: dict[tuple[str, str], int] = {}
     metrics: dict[str, Any] = {
         "activeRequests": 0,
         "peakActiveRequests": 0,
@@ -131,9 +161,13 @@ def create_fake_portal_app() -> FastAPI:
         "peakSz1": 0,
         "activeSz2": 0,
         "peakSz2": 0,
+        "peakPerStudentPortalConcurrency": 0,
         "totalRequests": 0,
         "sz1LoginPosts": 0,
         "sz2LoginPosts": 0,
+        "sz1LoginPostsByRoll": {},
+        "sz2LoginPostsByRoll": {},
+        "pathHitsByRoll": {},
         "datasetRequests": 0,
         "throttledResponses": 0,
         "throttleUntil": 0.0,
@@ -176,15 +210,45 @@ def create_fake_portal_app() -> FastAPI:
             "/control/mode",
             "/control/faults",
             "/control/expire-sessions",
+            "/control/expire-on-path",
+            "/control/password-override",
+            "/control/exam-timetable-mode",
         ):
             return await call_next(request)
 
         is_sz2 = path.startswith("/studzone2")
         is_sz1 = path.startswith("/studzone") and not is_sz2
         is_dataset_req = (
-            path not in ("/studzone", "/studzone/", "/studzone2", "/studzone2/")
+            path
+            not in (
+                "/studzone",
+                "/studzone/",
+                "/studzone/Login/StudLogin",
+                "/studzone2",
+                "/studzone2/",
+                "/studzone2/AttWfLoginPage.aspx",
+            )
             and request.method.upper() == "GET"
         )
+
+        # Track per-(student, portal) concurrency on authenticated dataset requests
+        student_portal_key: tuple[str, str] | None = None
+        if is_dataset_req and (is_sz1 or is_sz2):
+            cur_roll = (
+                sz1_sessions.get(request.cookies.get("SZ1_SESSION") or "")
+                if is_sz1
+                else sz2_sessions.get(request.cookies.get("SZ2_SESSION") or "")
+            )
+            if cur_roll:
+                student_portal_key = (cur_roll, "sz1" if is_sz1 else "sz2")
+                cur_c = active_per_student_portal.get(student_portal_key, 0) + 1
+                active_per_student_portal[student_portal_key] = cur_c
+                if cur_c > metrics["peakPerStudentPortalConcurrency"]:
+                    metrics["peakPerStudentPortalConcurrency"] = cur_c
+                metrics["pathHitsByRoll"].setdefault(cur_roll, {})
+                metrics["pathHitsByRoll"][cur_roll][path] = (
+                    metrics["pathHitsByRoll"][cur_roll].get(path, 0) + 1
+                )
 
         metrics["activeRequests"] += 1
         metrics["totalRequests"] += 1
@@ -215,6 +279,39 @@ def create_fake_portal_app() -> FastAPI:
                     content={"detail": "Fake portal rate limit simulated."},
                     headers={"Retry-After": str(rem)},
                 )
+
+            # Deterministic per-path session expiry rules (for targeted mid-sync expiry tests)
+            if is_dataset_req and (is_sz1 or is_sz2) and expire_path_rules:
+                tok1 = request.cookies.get("SZ1_SESSION")
+                tok2 = request.cookies.get("SZ2_SESSION")
+                cur_roll = sz1_sessions.get(tok1) if (is_sz1 and tok1) else (sz2_sessions.get(tok2) if (is_sz2 and tok2) else None)
+                if cur_roll:
+                    for rule in expire_path_rules:
+                        if (
+                            rule["remaining"] > 0
+                            and rule["path"] == path
+                            and (rule["roll"] is None or rule["roll"] == cur_roll)
+                        ):
+                            rule["remaining"] -= 1
+                            metrics["faultsInjected"]["expired_session"] += 1
+                            if is_sz1 and tok1:
+                                sz1_sessions.pop(tok1, None)
+                                return RedirectResponse(
+                                    url=f"/studzone/Login/StudLogin?ReturnUrl={path}",
+                                    status_code=302,
+                                )
+                            if is_sz2 and tok2:
+                                sz2_sessions.pop(tok2, None)
+                                if rule.get("ora_500"):
+                                    return HTMLResponse(
+                                        status_code=500,
+                                        content='<html><head><title>ORA-01403: no data found&lt;br&gt;ORA-06512: at "SRSC.ATTCPRSSTUDDETAILS1", line 49</title></head><body>Server Error in \'/studzone2\' Application. ORA-01403: no data found at SRSC.ATTCPRSSTUDDETAILS1</body></html>',
+                                    )
+                                return RedirectResponse(
+                                    url="/studzone2/AttWfLoginPage.aspx",
+                                    status_code=302,
+                                )
+                            break
 
             # Chaos fault injection on dataset GETs (controlled exclusively by /control/faults)
             if is_dataset_req:
@@ -287,6 +384,9 @@ def create_fake_portal_app() -> FastAPI:
                 await asyncio.sleep(delay)
             return await call_next(request)
         finally:
+            if student_portal_key is not None:
+                rem_c = max(0, active_per_student_portal.get(student_portal_key, 1) - 1)
+                active_per_student_portal[student_portal_key] = rem_c
             metrics["activeRequests"] -= 1
             if is_sz1:
                 metrics["activeSz1"] -= 1
@@ -311,6 +411,9 @@ def create_fake_portal_app() -> FastAPI:
             **metrics,
             "sz1ActiveSessions": len(sz1_sessions),
             "sz2ActiveSessions": len(sz2_sessions),
+            "examTimetableMode": exam_tt_state["mode"],
+            "examTimetableLastReferer": exam_tt_state["lastReferer"],
+            "examTimetableNoticePostCount": exam_tt_state["noticePostCount"],
         }
 
     @app.post("/metrics/reset")
@@ -318,9 +421,13 @@ def create_fake_portal_app() -> FastAPI:
         metrics["peakActiveRequests"] = 0
         metrics["peakSz1"] = 0
         metrics["peakSz2"] = 0
+        metrics["peakPerStudentPortalConcurrency"] = 0
         metrics["totalRequests"] = 0
         metrics["sz1LoginPosts"] = 0
         metrics["sz2LoginPosts"] = 0
+        metrics["sz1LoginPostsByRoll"] = {}
+        metrics["sz2LoginPostsByRoll"] = {}
+        metrics["pathHitsByRoll"] = {}
         metrics["datasetRequests"] = 0
         metrics["throttledResponses"] = 0
         metrics["throttleUntil"] = 0.0
@@ -350,8 +457,41 @@ def create_fake_portal_app() -> FastAPI:
             }
         )
         stale_viewstate_fired.clear()
+        expire_path_rules.clear()
+        password_overrides.clear()
+        active_per_student_portal.clear()
         sz1_sessions.clear()
         sz2_sessions.clear()
+        sz2_menu_visited.clear()
+        exam_tt_state.update({"mode": "published", "lastReferer": None, "noticePostCount": 0})
+        return {"ok": True}
+
+    @app.post("/control/exam-timetable-mode")
+    async def set_exam_timetable_mode(body: ExamTimetableModePayload):
+        exam_tt_state["mode"] = body.mode
+        exam_tt_state["noticePostCount"] = 0
+        exam_tt_state["lastReferer"] = None
+        return {"ok": True, "mode": body.mode}
+
+    @app.post("/control/expire-on-path")
+    async def add_expire_on_path(rule: ExpirePathRule):
+        expire_path_rules.append(
+            {
+                "path": rule.path,
+                "roll": rule.roll.strip().upper() if rule.roll else None,
+                "remaining": max(1, int(rule.remaining)),
+                "ora_500": bool(rule.ora_500),
+            }
+        )
+        return {"ok": True, "rules": len(expire_path_rules)}
+
+    @app.post("/control/password-override")
+    async def set_password_override(body: PasswordOverridePayload):
+        norm = body.roll.strip().upper()
+        if body.password is None:
+            password_overrides.pop(norm, None)
+        else:
+            password_overrides[norm] = body.password
         return {"ok": True}
 
     @app.post("/control/faults")
@@ -389,6 +529,7 @@ def create_fake_portal_app() -> FastAPI:
 
     @app.get("/studzone")
     @app.get("/studzone/")
+    @app.get("/studzone/Login/StudLogin")
     async def sz1_login_page():
         return HTMLResponse(SZ1_LOGIN_HTML.format(error=""))
 
@@ -400,14 +541,17 @@ def create_fake_portal_app() -> FastAPI:
     ):
         metrics["sz1LoginPosts"] += 1
         roll = rollno.strip().upper()
-        if not roll or password != valid_password_for_roll(roll):
+        if roll:
+            metrics["sz1LoginPostsByRoll"][roll] = metrics["sz1LoginPostsByRoll"].get(roll, 0) + 1
+        expected_pw = password_overrides.get(roll, valid_password_for_roll(roll))
+        if not roll or password != expected_pw:
             return HTMLResponse(
                 SZ1_LOGIN_HTML.format(error='<script>{"message":"Invalid roll number or password."}</script>')
             )
         token = secrets.token_hex(16)
         sz1_sessions[token] = roll
         resp = HTMLResponse(f"<html><body><h1>Welcome STUDENT {roll}</h1></body></html>")
-        resp.set_cookie("SZ1_SESSION", token, path="/", httponly=True)
+        resp.set_cookie("SZ1_SESSION", token, path="/studzone", httponly=True)
         return resp
 
     @app.get("/studzone/Home/Profile")
@@ -479,6 +623,7 @@ def create_fake_portal_app() -> FastAPI:
 
     @app.get("/studzone2")
     @app.get("/studzone2/")
+    @app.get("/studzone2/AttWfLoginPage.aspx")
     async def sz2_login_page():
         return HTMLResponse(SZ2_LOGIN_HTML.format(error=""))
 
@@ -490,6 +635,8 @@ def create_fake_portal_app() -> FastAPI:
     ):
         metrics["sz2LoginPosts"] += 1
         roll = txtusercheck.strip().upper()
+        if roll:
+            metrics["sz2LoginPostsByRoll"][roll] = metrics["sz2LoginPostsByRoll"].get(roll, 0) + 1
         if (
             fault_config["stale_viewstate_rate"] > 0
             and roll
@@ -502,7 +649,8 @@ def create_fake_portal_app() -> FastAPI:
                 status_code=500,
                 content="<html><title>Validation of viewstate MAC failed.</title><body>Server Error in '/studzone2' Application. Validation of viewstate MAC failed.</body></html>",
             )
-        if not roll or txtpwdcheck != valid_password_for_roll(roll):
+        expected_pw = password_overrides.get(roll, valid_password_for_roll(roll))
+        if not roll or txtpwdcheck != expected_pw:
             return HTMLResponse(SZ2_LOGIN_HTML.format(error="<p>Invalid credentials</p>"))
         token = secrets.token_hex(16)
         sz2_sessions[token] = roll
@@ -542,13 +690,59 @@ def create_fake_portal_app() -> FastAPI:
         metrics["datasetRequests"] += 1
         return HTMLResponse(personalize_html(fixtures["sz2_grades"], roll))
 
+    @app.get("/studzone2/AttWfStudMenu.aspx")
+    async def sz2_menu(request: Request):
+        tok = request.cookies.get("SZ2_SESSION")
+        roll = sz2_sessions.get(tok) if tok else None
+        if not roll:
+            return RedirectResponse(url="/studzone2/AttWfLoginPage.aspx", status_code=302)
+        assert tok is not None
+        sz2_menu_visited.add(tok)
+        return HTMLResponse(personalize_html(fixtures["sz2_menu"], roll))
+
     @app.get("/studzone2/FrmEpsTimetable.aspx")
     async def sz2_exam_timetable(request: Request):
-        roll = _require_sz2_roll(request)
+        tok = request.cookies.get("SZ2_SESSION")
+        roll = sz2_sessions.get(tok) if tok else None
         if not roll:
-            return HTMLResponse(SZ2_LOGIN_HTML.format(error=""))
+            return RedirectResponse(url="/studzone2/AttWfLoginPage.aspx", status_code=302)
+        assert tok is not None
+        ref = request.headers.get("referer") or ""
+        exam_tt_state["lastReferer"] = ref
+        mode = exam_tt_state["mode"]
+        if mode == "page_redirect":
+            return RedirectResponse(url="/studzone2/AttWfLoginPage.aspx", status_code=302)
+        if mode == "require_menu_referer":
+            if tok not in sz2_menu_visited or "/studzone2/" not in ref.lower():
+                return RedirectResponse(url="/studzone2/AttWfLoginPage.aspx", status_code=302)
+        if mode == "server_error":
+            return HTMLResponse(status_code=500, content=fixtures["sz2_server_error"])
+        if mode == "unpublished":
+            metrics["datasetRequests"] += 1
+            return HTMLResponse(personalize_html(fixtures["sz2_exam_timetable_unpublished"], roll))
+        if mode == "notice":
+            metrics["datasetRequests"] += 1
+            return HTMLResponse(personalize_html(fixtures["sz2_exam_timetable_notice"], roll))
         metrics["datasetRequests"] += 1
         return HTMLResponse(personalize_html(fixtures["sz2_exam_timetable"], roll))
+
+    @app.post("/studzone2/FrmEpsTimetable.aspx")
+    async def sz2_exam_timetable_post(request: Request):
+        tok = request.cookies.get("SZ2_SESSION")
+        roll = sz2_sessions.get(tok) if tok else None
+        if not roll:
+            return RedirectResponse(url="/studzone2/AttWfLoginPage.aspx", status_code=302)
+        form_data = await request.form()
+        viewstate = str(form_data.get("__VIEWSTATE") or "")
+        btn = str(form_data.get("Button1") or "")
+        exam_tt_state["noticePostCount"] += 1
+        mode = exam_tt_state["mode"]
+        if mode == "notice":
+            if viewstate == "NOTICE_VIEWSTATE_TOKEN" and btn.strip().lower() == "ok":
+                return HTMLResponse(personalize_html(fixtures["sz2_exam_timetable"], roll))
+            return HTMLResponse(status_code=500, content=fixtures["sz2_server_error"])
+        # Clicking Ok on an already-rendered/unpublished page goes back to menu
+        return RedirectResponse(url="/studzone2/AttWfStudMenu.aspx", status_code=302)
 
     @app.get("/studzone2/EpsWfSeating.aspx")
     async def sz2_seating(request: Request):

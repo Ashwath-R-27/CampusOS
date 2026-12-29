@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
 import {
@@ -68,7 +68,6 @@ export default function LoginPage() {
   const rollNumber = rollOverride ?? savedRoll;
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
   const [storeConsent, setStoreConsent] = useState(false);
   const [privacyAccepted, setPrivacyAccepted] = useState(false);
   const [privacyVersion, setPrivacyVersion] = useState(DEFAULT_PRIVACY_VERSION);
@@ -77,10 +76,13 @@ export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [waitSeconds, setWaitSeconds] = useState(0);
   const [error, setError] = useState<{ code: string; message: string } | null>(null);
+  const redirectingToSyncRef = useRef(false);
 
   useEffect(() => {
-    if (!authLoading && session?.authenticated) {
-      router.replace(session.hasSyncedData ? "/dashboard" : "/sync");
+    if (!authLoading && session?.authenticated && !redirectingToSyncRef.current) {
+      router.replace(
+        session.loginSyncPending || !session.hasSyncedData ? "/sync" : "/dashboard"
+      );
     }
   }, [authLoading, session, router]);
 
@@ -128,12 +130,10 @@ export default function LoginPage() {
   );
 
   const finishAuthenticatedLogin = async (cleanedRoll: string) => {
+    // Every login after a logout triggers a full sync regardless of cooldown.
+    redirectingToSyncRef.current = true;
     try {
-      if (rememberMe) {
-        window.localStorage.setItem(LAST_ROLL_STORAGE_KEY, cleanedRoll);
-      } else {
-        window.localStorage.removeItem(LAST_ROLL_STORAGE_KEY);
-      }
+      window.localStorage.setItem(LAST_ROLL_STORAGE_KEY, cleanedRoll);
     } catch {
       // Ignore storage errors
     }
@@ -184,8 +184,8 @@ export default function LoginPage() {
       await loginStudent({
         rollNumber: cleanedRoll,
         password,
-        rememberMe,
-        storeCredentialForResync: rememberMe && storeConsent,
+        rememberMe: true,
+        storeCredentialForResync: storeConsent,
         acceptedPrivacyVersion: privacyVersion,
       });
 
@@ -411,44 +411,32 @@ export default function LoginPage() {
                     </div>
                   </div>
 
-                  {/* Remember Me, Optional Encrypted Re-Sync & Required Privacy Consent */}
+                  {/* Stay Logged In Note, Optional Encrypted Re-Sync Consent & Required Privacy Consent */}
                   <div className="space-y-2.5 pt-1">
-                    <label className="flex items-start gap-2.5 cursor-pointer ec-text-14">
+                    <p className="ec-text-12 text-[var(--ec-muted)] px-1">
+                      You&apos;ll stay signed in on this device via a secure HttpOnly session until
+                      you click <strong className="text-[var(--ec-text)]">Logout</strong>.
+                    </p>
+
+                    <label className="flex items-start gap-2.5 cursor-pointer rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)]/70 p-3 ec-text-12">
                       <input
+                        id="store-password-consent"
                         type="checkbox"
-                        checked={rememberMe}
-                        onChange={(e) => {
-                          setRememberMe(e.target.checked);
-                          if (!e.target.checked) setStoreConsent(false);
-                        }}
-                        className="mt-1 h-4 w-4 rounded accent-[var(--ec-primary)]"
+                        checked={storeConsent}
+                        onChange={(e) => setStoreConsent(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded accent-[var(--ec-accent)] shrink-0"
                       />
-                      <span className="text-[var(--ec-text)]">
-                        Remember me{" "}
-                        <span className="text-[var(--ec-muted)] ec-text-12">
-                          (persistent HttpOnly session cookie for 30 days)
-                        </span>
+                      <span className="text-[var(--ec-muted)] leading-relaxed">
+                        <strong className="text-[var(--ec-text)] inline-flex items-center gap-1">
+                          <KeyRound className="h-3.5 w-3.5 text-[var(--ec-accent)]" />
+                          Optional: Save portal password encrypted for re-sync
+                        </strong>{" "}
+                        Keep my PSG Tech password encrypted on the server (never in browser storage)
+                        so CampusOS can automatically refresh stale data in the background and
+                        re-sync without asking. Without this, you stay signed in and only enter your
+                        password when a sync is needed. Logout permanently deletes it.
                       </span>
                     </label>
-
-                    {rememberMe && (
-                      <label className="flex items-start gap-2.5 cursor-pointer rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)]/70 p-3 ec-text-12">
-                        <input
-                          type="checkbox"
-                          checked={storeConsent}
-                          onChange={(e) => setStoreConsent(e.target.checked)}
-                          className="mt-0.5 h-4 w-4 rounded accent-[var(--ec-accent)] shrink-0"
-                        />
-                        <span className="text-[var(--ec-muted)] leading-relaxed">
-                          <strong className="text-[var(--ec-text)] inline-flex items-center gap-1">
-                            <KeyRound className="h-3.5 w-3.5 text-[var(--ec-accent)]" />
-                            Optional one-click re-sync consent:
-                          </strong>{" "}
-                          Keep my password encrypted on the server (never in browser storage) so I
-                          can sync later without retyping. Logout permanently deletes it.
-                        </span>
-                      </label>
-                    )}
 
                     <label className="flex items-start gap-2.5 cursor-pointer rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)]/50 p-3 ec-text-12">
                       <input

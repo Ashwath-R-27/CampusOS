@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+export const maxDuration = 300;
 
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   "host",
@@ -43,7 +44,19 @@ async function proxyToBackend(req: NextRequest, context: RouteContext): Promise<
     );
   }
 
-  const backendBase = (process.env.BACKEND_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+  const rawBackendUrl = (process.env.BACKEND_URL || "").trim();
+  if (!rawBackendUrl && process.env.NODE_ENV === "production") {
+    return Response.json(
+      {
+        detail: {
+          code: "backend_unconfigured",
+          message: "BACKEND_URL environment variable is not configured on the frontend server.",
+        },
+      },
+      { status: 502 }
+    );
+  }
+  const backendBase = (rawBackendUrl || "http://127.0.0.1:8000").replace(/\/+$/, "");
   const encodedPath = path.map((seg) => encodeURIComponent(seg)).join("/");
   const targetUrl = `${backendBase}/api/${encodedPath}${req.nextUrl.search}`;
 

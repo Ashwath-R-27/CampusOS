@@ -52,8 +52,7 @@ class Settings(BaseSettings):
     db_max_overflow: int = 20
     db_pool_timeout: int = 30
 
-    # Storage & CORS
-    posters_dir: str = "./data/posters"
+    # CORS & reverse proxy
     frontend_origin: str = "http://localhost:3000"
 
     # Secrets (comma-separated Fernet keys supported in encryption_key for zero-downtime key rotation)
@@ -61,19 +60,28 @@ class Settings(BaseSettings):
     csrf_secret: str = ""
 
     # Trusted reverse proxies (only trust X-Real-IP / X-Forwarded-For from these CIDRs)
-    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    trusted_proxy_cidrs: str = (
+        "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
+    )
 
-    # Cookies & sessions
+    # Cookies & rolling DB sessions (400 days = browser RFC 6265bis max cookie lifetime)
     cookie_name: str = "ecampus_session"
     admin_cookie_name: str = "campusos_admin_session"
     csrf_cookie_name: str = "campusos_csrf"
+    cookie_domain: str = ""
     cookie_secure: bool = True
     cookie_samesite: str = "lax"
-    session_ttl_hours: int = 24
+    session_ttl_days: int = 400
+    session_roll_interval_seconds: int = 3600
     admin_session_ttl_hours: int = 12
-    remember_me_ttl_days: int = 30
+    demo_session_ttl_hours: int = 12
     portal_session_ttl_seconds: int = 1800
     poster_max_bytes: int = 5 * 1024 * 1024
+
+    # Sync cooldowns & automatic stale-data background sync
+    manual_sync_cooldown_seconds: int = 600
+    failed_retry_cooldown_seconds: int = 60
+    auto_sync_stale_hours: float = 6.0
 
     # Async portal client controls (no login queue; bounded safety cap on total portal connections)
     portal_sz1_base_url: str = "https://ecampus.psgtech.ac.in/studzone"
@@ -90,7 +98,7 @@ class Settings(BaseSettings):
     portal_connection_wait_timeout_seconds: float = 15.0
     portal_throttle_base_seconds: int = 30
     portal_throttle_max_seconds: int = 300
-    sync_step_timeout_seconds: int = 45
+    sync_step_timeout_seconds: int = 65
     sync_heartbeat_interval_seconds: float = 5.0
     sync_stale_timeout_seconds: float = 45.0
     sync_recover_on_startup: bool = True
@@ -171,12 +179,28 @@ class Settings(BaseSettings):
             return direct
         return self.resolved_database_url()
 
-    def resolved_posters_dir(self) -> Path:
-        p = Path(self.posters_dir)
-        if not p.is_absolute():
-            p = Path(__file__).resolve().parents[1] / p
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+    @property
+    def effective_session_ttl_seconds(self) -> int:
+        # Clamp to 400 days (browser maximum cookie lifetime per RFC 6265bis).
+        clamped_days = max(1, min(400, int(self.session_ttl_days)))
+        return clamped_days * 86400
+
+    @property
+    def effective_cookie_domain(self) -> str | None:
+        cleaned = (self.cookie_domain or "").strip()
+        return cleaned or None
+
+    @property
+    def effective_auto_sync_stale_seconds(self) -> int:
+        return max(1, int(round(float(self.auto_sync_stale_hours) * 3600.0)))
+
+    @property
+    def effective_manual_sync_cooldown_seconds(self) -> int:
+        return max(0, int(self.manual_sync_cooldown_seconds))
+
+    @property
+    def effective_failed_retry_cooldown_seconds(self) -> int:
+        return max(0, int(self.failed_retry_cooldown_seconds))
 
     def allowed_origins(self) -> list[str]:
         return [o.strip().rstrip("/") for o in self.frontend_origin.split(",") if o.strip()]
@@ -225,6 +249,20 @@ class Settings(BaseSettings):
 
         if not self.portal_verify_tls:
             errors.append("PORTAL_VERIFY_TLS must be true in production.")
+
+        if self.auto_sync_stale_hours <= 0:
+            errors.append("AUTO_SYNC_STALE_HOURS must be greater than 0.")
+
+        cookie_dom = self.effective_cookie_domain
+        if cookie_dom and (
+            "://" in cookie_dom
+            or "/" in cookie_dom
+            or any(ch.isspace() for ch in cookie_dom)
+            or "." not in cookie_dom.lstrip(".")
+        ):
+            errors.append(
+                "COOKIE_DOMAIN must be a bare domain such as '.example.com' (no scheme or path)."
+            )
 
         origins = self.allowed_origins()
         if not origins:

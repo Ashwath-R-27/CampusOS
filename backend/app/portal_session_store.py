@@ -43,10 +43,13 @@ class PortalSessionStore:
         cookies = sessions.export_cookies()
         has_cookies = bool(cookies.get("sz1") or cookies.get("sz2"))
         if self._db is not None and self._cipher.configured and has_cookies:
+            raw_ref = str(getattr(sessions, "sz2_referer", "") or "").strip()
+            safe_ref = raw_ref.split("?", 1)[0].split("#", 1)[0] if raw_ref else ""
             blob = json.dumps(
                 {
                     "roll_number": norm_roll,
                     "cookies": cookies,
+                    "sz2_referer": safe_ref,
                     "saved_at": time.time(),
                 }
             )
@@ -65,11 +68,11 @@ class PortalSessionStore:
         with self._lock:
             self._mem[(norm_roll, token_hash)] = (sessions, time.monotonic() + self._ttl)
 
-    def _load_cookies_from_db(
+    def _load_session_payload_from_db(
         self,
         token_hash: str,
         norm_roll: str,
-    ) -> dict[str, list[dict[str, Any]]] | None:
+    ) -> tuple[dict[str, list[dict[str, Any]]], str] | None:
         if self._db is None or not self._cipher.configured:
             return None
         row = self._db.get_portal_session(
@@ -89,8 +92,17 @@ class PortalSessionStore:
             return None
         cookies = payload.get("cookies") or {}
         if cookies.get("sz1") or cookies.get("sz2"):
-            return cookies
+            sz2_ref = str(payload.get("sz2_referer") or "").strip()
+            return cookies, sz2_ref
         return None
+
+    def _load_cookies_from_db(
+        self,
+        token_hash: str,
+        norm_roll: str,
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        loaded = self._load_session_payload_from_db(token_hash, norm_roll)
+        return loaded[0] if loaded is not None else None
 
     def get_async(
         self,
@@ -102,13 +114,15 @@ class PortalSessionStore:
     ) -> AsyncPortalSessions | None:
         norm_roll = roll_number.strip().upper()
 
-        cookies = self._load_cookies_from_db(token_hash, norm_roll)
-        if cookies is not None:
+        loaded = self._load_session_payload_from_db(token_hash, norm_roll)
+        if loaded is not None:
+            cookies, sz2_ref = loaded
             return AsyncPortalSessions.from_serialized_cookies(
                 roll_number=norm_roll,
                 cookies=cookies,
                 portal_config=portal_config,
                 connection_cap=connection_cap,
+                sz2_referer=sz2_ref,
             )
 
         now = time.monotonic()
@@ -130,6 +144,7 @@ class PortalSessionStore:
                     cookies=c,
                     portal_config=portal_config,
                     connection_cap=connection_cap,
+                    sz2_referer=str(getattr(sess, "sz2_referer", "") or ""),
                 )
             if isinstance(sess, AsyncPortalSessions):
                 return sess
@@ -145,12 +160,14 @@ class PortalSessionStore:
         norm_roll = roll_number.strip().upper() if roll_number else None
 
         if norm_roll:
-            cookies = self._load_cookies_from_db(token_hash, norm_roll)
-            if cookies is not None:
+            loaded = self._load_session_payload_from_db(token_hash, norm_roll)
+            if loaded is not None:
+                cookies, sz2_ref = loaded
                 return PortalSessions.from_serialized_cookies(
                     roll_number=norm_roll,
                     cookies=cookies,
                     portal_config=portal_config,
+                    sz2_referer=sz2_ref,
                 )
 
         now = time.monotonic()
@@ -209,3 +226,66 @@ class PortalSessionStore:
         if self._db is not None:
             self._db.delete_portal_sessions_for_roll(norm_roll)
         self.clear_memory_for_roll(norm_roll)
+
+
+class EphemeralSyncPasswordStore:
+    """
+    Strictly in-memory, short-lived password holder scoped to a single student login/reauth
+    for the immediate sync that follows.
+
+    Guarantees:
+    - Never persisted to PostgreSQL, disk, or logs.
+    - Scoped to `(roll_number, token_hash)` with a short TTL.
+    - Explicitly discarded as soon as the sync ends, on logout, or on InvalidCredentialsError.
+    """
+
+    def __init__(self, *, ttl_seconds: int = 180) -> None:
+        self._ttl = max(30, int(ttl_seconds))
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str], tuple[str, float]] = {}
+
+    def put(self, token_hash: str, roll_number: str, password: str) -> None:
+        if not token_hash or not roll_number or not password:
+            return
+        norm_roll = roll_number.strip().upper()
+        with self._lock:
+            self._prune_locked()
+            self._entries[(norm_roll, token_hash)] = (password, time.monotonic() + self._ttl)
+
+    def get(self, token_hash: str, roll_number: str) -> str | None:
+        if not token_hash or not roll_number:
+            return None
+        norm_roll = roll_number.strip().upper()
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get((norm_roll, token_hash))
+            if not item:
+                return None
+            pw, exp = item
+            if now >= exp:
+                self._entries.pop((norm_roll, token_hash), None)
+                return None
+            return pw
+
+    def discard(self, token_hash: str, roll_number: str | None = None) -> None:
+        with self._lock:
+            if roll_number:
+                self._entries.pop((roll_number.strip().upper(), token_hash), None)
+            else:
+                for k in [k for k in self._entries if k[1] == token_hash]:
+                    self._entries.pop(k, None)
+
+    def discard_for_roll(self, roll_number: str) -> None:
+        norm_roll = roll_number.strip().upper()
+        with self._lock:
+            for k in [k for k in self._entries if k[0] == norm_roll]:
+                self._entries.pop(k, None)
+
+    def has(self, token_hash: str, roll_number: str) -> bool:
+        return self.get(token_hash, roll_number) is not None
+
+    def _prune_locked(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, (_pw, exp) in self._entries.items() if now >= exp]
+        for k in expired:
+            self._entries.pop(k, None)

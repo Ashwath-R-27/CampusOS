@@ -1,0 +1,92 @@
+# Render Blueprint for CampusOS Backend API
+# Single always-on FastAPI instance backed by Neon PostgreSQL.
+# Nothing durable is kept in Render memory or on Render's ephemeral disk.
+
+services:
+  - type: web
+    name: campusos-api
+    runtime: python
+    plan: starter
+    numInstances: 1
+    region: singapore
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install .
+    preDeployCommand: alembic upgrade head
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/health/live
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_JSON
+        value: "true"
+
+      # Neon PostgreSQL (set in Render Dashboard)
+      # DATABASE_URL: Neon pooled URI (?sslmode=require)
+      # DIRECT_DATABASE_URL: Neon direct (unpooled) URI used by `alembic upgrade head`
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_DATABASE_URL
+        sync: false
+
+      # Frontend origin(s) allowed for CORS & CSRF Origin verification
+      # Example: https://campusos.vercel.app or https://app.yourdomain.com
+      - key: FRONTEND_ORIGIN
+        sync: false
+
+      # Secrets (generate fresh values in Render Dashboard; never commit)
+      # ENCRYPTION_KEY: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+      # CSRF_SECRET: openssl rand -hex 32
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: CSRF_SECRET
+        sync: false
+
+      # Rolling HttpOnly, Secure cookies & persistent DB sessions (browser max = 400 days)
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: lax
+      # Leave COOKIE_DOMAIN empty when proxying /api/* via Vercel.
+      # Set to .yourdomain.com ONLY when using same-site custom subdomains (app.<domain> + api.<domain>).
+      - key: COOKIE_DOMAIN
+        value: ""
+      - key: SESSION_TTL_DAYS
+        value: "400"
+      - key: SESSION_ROLL_INTERVAL_SECONDS
+        value: "3600"
+      - key: ADMIN_SESSION_TTL_HOURS
+        value: "12"
+      - key: PORTAL_SESSION_TTL_SECONDS
+        value: "1800"
+
+      # Sync cooldowns & automatic background refresh for stale data
+      - key: MANUAL_SYNC_COOLDOWN_SECONDS
+        value: "600"
+      - key: FAILED_RETRY_COOLDOWN_SECONDS
+        value: "60"
+      - key: AUTO_SYNC_STALE_HOURS
+        value: "6"
+
+      # Reverse proxy trust (Render internal proxy networks)
+      - key: TRUSTED_PROXY_CIDRS
+        value: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
+
+      # Portal TLS & safety caps
+      - key: PORTAL_VERIFY_TLS
+        value: "true"
+      - key: PORTAL_MAX_CONNECTIONS
+        value: "20"
+      - key: DEMO_MODE
+        value: "NO"
+
+      # Optional integrations (leave blank if unused)
+      - key: SENTRY_DSN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite

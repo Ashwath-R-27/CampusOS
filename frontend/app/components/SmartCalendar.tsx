@@ -31,6 +31,7 @@ import {
   getNow,
   getTodayDateKey,
 } from "~/lib/date";
+import { formatAttendanceUpToLabel } from "~/lib/sync-status";
 import { getDayPeriods, getMergedDayBlocks, getTrackableDayPeriods } from "~/lib/timetable";
 import type { AnchorRect } from "~/lib/popup-motion";
 import { getAcademicSchedule, getAttendance, getExams, getTimetable } from "~/services";
@@ -303,7 +304,7 @@ export default function SmartCalendar() {
                   backgroundColor: "color-mix(in srgb, var(--ec-exemption) 12%, transparent)",
                 }}
               >
-                Portal updating
+                {formatAttendanceUpToLabel(lastSyncedDate)}
               </span>
             )}
             {effectiveLastWorkingDay ? (

@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   Check,
   Download,
+  LogOut,
   Monitor,
   Moon,
   Palette,
@@ -61,9 +62,11 @@ const LANDING_TABS: TabType[] = [
 
 export default function SettingsView() {
   const router = useRouter();
-  const { session, completeAccountDeletion } = useAuth();
+  const { session, logoutAll, completeAccountDeletion } = useAuth();
   const { prefs, tokens, updatePrefs, resetPrefs } = usePreferences();
 
+  const [confirmLogoutAllOpen, setConfirmLogoutAllOpen] = useState(false);
+  const [loggingOutAll, setLoggingOutAll] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -119,6 +122,17 @@ export default function SettingsView() {
     }
     next[slotIdx] = tab;
     updatePrefs({ mobileDockTabs: next });
+  };
+
+  const handleLogoutAllDevices = async () => {
+    setLoggingOutAll(true);
+    try {
+      await logoutAll();
+      setConfirmLogoutAllOpen(false);
+      router.replace("/");
+    } finally {
+      setLoggingOutAll(false);
+    }
   };
 
   const handleDeleteData = async () => {
@@ -562,6 +576,14 @@ export default function SettingsView() {
           </p>
         )}
 
+        {!session?.isDemo && (
+          <p className="ec-text-12 text-[var(--ec-muted)]">
+            {session?.hasStoredCredential
+              ? "Encrypted re-sync password storage is active for this session. Logging out deletes your session and stored password immediately."
+              : "No portal password is stored for this session. You stay logged in until you click Logout and only enter your password when a sync is needed."}
+          </p>
+        )}
+
         <div className="flex flex-wrap items-center gap-3">
           <a
             href={getExportDataUrl()}
@@ -571,6 +593,17 @@ export default function SettingsView() {
             <Download className="h-4 w-4" aria-hidden="true" />
             Export My Data (JSON)
           </a>
+
+          {!session?.isDemo && (
+            <button
+              type="button"
+              onClick={() => setConfirmLogoutAllOpen(true)}
+              className="inline-flex items-center gap-2 rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-5 py-3 ec-text-14 font-bold text-[var(--ec-text)] hover:border-[var(--ec-exemption)] hover:text-[var(--ec-exemption)] transition cursor-pointer"
+            >
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+              Log out of all devices
+            </button>
+          )}
 
           <button
             type="button"
@@ -586,6 +619,21 @@ export default function SettingsView() {
           </button>
         </div>
       </section>
+
+      {/* Log Out All Devices Confirmation Modal */}
+      <ConfirmDialog
+        open={confirmLogoutAllOpen}
+        ariaLabel="Confirm logging out of all devices"
+        title="Log out of all devices?"
+        description="This immediately signs you out on every phone, tablet, and computer where CampusOS is logged in and permanently deletes all stored encrypted portal passwords and portal sessions. Your saved CampusOS data stays intact for your next sign-in."
+        confirmLabel="Log out of all devices"
+        cancelLabel="Cancel"
+        loading={loggingOutAll}
+        loadingLabel="Logging out…"
+        tone="danger"
+        onCancel={() => setConfirmLogoutAllOpen(false)}
+        onConfirm={() => void handleLogoutAllDevices()}
+      />
 
       {/* Delete Confirmation Modal */}
       <ConfirmDialog

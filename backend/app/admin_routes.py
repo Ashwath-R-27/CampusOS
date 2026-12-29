@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import (
@@ -125,17 +124,6 @@ def _parse_json_list_form(raw: str | None, field_name: str) -> list[Any]:
     return parsed
 
 
-def _safe_unlink(posters_dir: Path, filename: str | None) -> None:
-    if not filename:
-        return
-    try:
-        target = (posters_dir / filename).resolve()
-        if target.parent == posters_dir.resolve() and target.is_file():
-            target.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def build_admin_router(
     *,
     settings: Settings,
@@ -147,11 +135,11 @@ def build_admin_router(
     is_demo_request_fn=None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/admin", tags=["admin"])
-    posters_dir = settings.resolved_posters_dir()
 
     samesite = settings.cookie_samesite.lower()
     if samesite not in ("lax", "strict", "none"):
         samesite = "lax"
+    cookie_domain = settings.effective_cookie_domain
 
     def _reject_if_demo_session(request: Request) -> None:
         if is_demo_request_fn and is_demo_request_fn(request):
@@ -403,6 +391,7 @@ def build_admin_router(
             httponly=True,
             secure=settings.cookie_secure,
             samesite=samesite,
+            domain=cookie_domain,
             path="/",
             max_age=ttl_seconds,
         )
@@ -450,6 +439,7 @@ def build_admin_router(
         response.delete_cookie(
             key=settings.admin_cookie_name,
             path="/",
+            domain=cookie_domain,
             httponly=True,
             secure=settings.cookie_secure,
             samesite=samesite,
@@ -756,6 +746,7 @@ def build_admin_router(
 
         poster_filename: str | None = None
         poster_ctype: str | None = None
+        poster_bytes: bytes | None = None
         if poster is not None and poster.filename:
             raw = await poster.read(settings.poster_max_bytes + 1)
             try:
@@ -769,7 +760,7 @@ def build_admin_router(
                 ) from exc
             poster_filename = f"{uuid.uuid4().hex}{ext}"
             poster_ctype = ctype
-            (posters_dir / poster_filename).write_bytes(clean_bytes)
+            poster_bytes = clean_bytes
 
         created = db.create_event(
             title=fields["title"],
@@ -780,6 +771,7 @@ def build_admin_router(
             registration_url=fields["registration_url"],
             poster_filename=poster_filename,
             poster_content_type=poster_ctype,
+            poster_bytes=poster_bytes,
             open_to_all=fields["open_to_all"],
             departments=fields["departments"],
             years=fields["years"],
@@ -836,9 +828,9 @@ def build_admin_router(
             raw_years=_parse_json_list_form(years, "years"),
         )
 
-        old_filename = existing.get("posterFilename")
-        poster_filename = old_filename
-        poster_ctype = existing.get("posterContentType")
+        poster_filename: str | None = None
+        poster_ctype: str | None = None
+        poster_bytes: bytes | None = None
         should_remove = _parse_bool_form(removePoster)
         replaced_file = False
 
@@ -855,11 +847,8 @@ def build_admin_router(
                 ) from exc
             poster_filename = f"{uuid.uuid4().hex}{ext}"
             poster_ctype = ctype
-            (posters_dir / poster_filename).write_bytes(clean_bytes)
+            poster_bytes = clean_bytes
             replaced_file = True
-        elif should_remove:
-            poster_filename = None
-            poster_ctype = None
 
         updated = db.update_event(
             event_id,
@@ -871,18 +860,16 @@ def build_admin_router(
             registration_url=fields["registration_url"],
             poster_filename=poster_filename,
             poster_content_type=poster_ctype,
+            poster_bytes=poster_bytes,
+            replace_poster=replaced_file,
+            remove_poster=should_remove,
             open_to_all=fields["open_to_all"],
             departments=fields["departments"],
             years=fields["years"],
             actor_id=admin["id"],
         )
         if not updated:
-            if replaced_file:
-                _safe_unlink(posters_dir, poster_filename)
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
-
-        if (replaced_file or should_remove) and old_filename and old_filename != poster_filename:
-            _safe_unlink(posters_dir, old_filename)
 
         db.add_audit_log(
             actor_id=admin["id"],
@@ -911,7 +898,6 @@ def build_admin_router(
         deleted = db.delete_event(event_id)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
-        _safe_unlink(posters_dir, deleted.get("posterFilename"))
         db.add_audit_log(
             actor_id=admin["id"],
             actor_username=admin["username"],
@@ -926,15 +912,12 @@ def build_admin_router(
 
     @router.get("/events/{event_id}/poster")
     def admin_get_event_poster(event_id: int, admin: dict[str, Any] = Depends(require_admin)):
-        meta = db.get_event_poster_meta(event_id)
-        if not meta or not meta[1]:
+        poster = db.get_event_poster_bytes(event_id)
+        if not poster:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Poster not found.")
-        _, filename, ctype = meta
-        target = (posters_dir / filename).resolve()
-        if target.parent != posters_dir.resolve() or not target.is_file():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Poster not found.")
+        poster_bytes, ctype = poster
         return Response(
-            content=target.read_bytes(),
+            content=poster_bytes,
             media_type=ctype or "image/jpeg",
             headers={
                 "Cache-Control": "private, no-store",

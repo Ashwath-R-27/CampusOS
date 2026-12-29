@@ -1,7 +1,12 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { clearCachedCsrfToken, getAuthSession, logoutStudent } from "~/services";
+import {
+  clearCachedCsrfToken,
+  getAuthSession,
+  logoutAllDevices,
+  logoutStudent,
+} from "~/services";
 import type { AuthSession } from "~/types";
 import { clearLocalPreferencesCache, usePreferences } from "@/context/PreferencesContext";
 import { resetSharedSimulationState } from "@/hooks/useAttendanceSimulation";
@@ -50,6 +55,7 @@ interface AuthContextValue {
   refreshSession: () => Promise<AuthSession | null>;
   bumpDataVersion: () => void;
   logout: () => Promise<void>;
+  logoutAll: () => Promise<void>;
   clearLocalStudentState: () => void;
   completeAccountDeletion: () => void;
 }
@@ -127,6 +133,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const logoutAll = useCallback(async () => {
+    try {
+      await logoutAllDevices();
+    } catch {
+      // Clear local state regardless
+    } finally {
+      lastRollRef.current = null;
+      clearStudentBrowserState();
+      setSession(null);
+      setDataVersion((v) => v + 1);
+    }
+  }, []);
+
   const completeAccountDeletion = useCallback(() => {
     lastRollRef.current = null;
     clearStudentBrowserState();
@@ -142,6 +161,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshSession,
       bumpDataVersion,
       logout,
+      logoutAll,
       clearLocalStudentState: clearStudentBrowserState,
       completeAccountDeletion,
     }),
@@ -152,6 +172,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshSession,
       bumpDataVersion,
       logout,
+      logoutAll,
       completeAccountDeletion,
     ]
   );

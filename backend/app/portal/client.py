@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import html as html_lib
 import logging
 import random
 import re
@@ -176,6 +177,64 @@ def _describe_exception_chain(exc: BaseException) -> tuple[str, str]:
     return " -> ".join(types), redact_pii(str(root))[:300]
 
 
+def sanitize_portal_path_for_log(url: Any) -> str:
+    """Returns only the sanitized URL path (never host, query, credentials, cookies, or PII)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return "<empty>"
+    parsed = urlsplit(raw)
+    return redact_pii(parsed.path or "/")
+
+
+def format_redirect_paths(resp: Any, *, requested_url: str = "") -> str:
+    """Formats redirect hops strictly as status:path (never host, query, cookies, or PII)."""
+    history = getattr(resp, "history", None)
+    hops: list[str] = []
+    if isinstance(history, (list, tuple)):
+        for hop in history:
+            raw_code = getattr(hop, "status_code", 0)
+            code = raw_code if isinstance(raw_code, int) else 0
+            headers = getattr(hop, "headers", None)
+            loc = None
+            if headers is not None and hasattr(headers, "get"):
+                loc = headers.get("location") or headers.get("Location")
+            if isinstance(loc, str) and loc.strip():
+                hops.append(f"{code}:{sanitize_portal_path_for_log(loc)}")
+            else:
+                hops.append(f"{code}:{sanitize_portal_path_for_log(getattr(hop, 'url', ''))}")
+    if hops:
+        return "->".join(hops)
+    req_path = sanitize_portal_path_for_log(requested_url) if requested_url else ""
+    final_path = sanitize_portal_path_for_log(getattr(resp, "url", "")) if resp is not None else ""
+    if req_path and final_path and final_path != "<empty>" and final_path != req_path:
+        return final_path
+    return "none"
+
+
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_safe_page_title(resp: Any) -> str:
+    """Extracts a PII-redacted, length-bounded HTML <title> for safe telemetry (never logs student data)."""
+    if resp is None:
+        return "none"
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        ctype = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+        if ctype and "html" not in ctype and "xml" not in ctype and "text/" not in ctype:
+            return "none"
+    raw_text = getattr(resp, "text", None)
+    if not isinstance(raw_text, str) or not raw_text:
+        return "none"
+    m = _HTML_TITLE_RE.search(raw_text[:8192])
+    if not m:
+        return "none"
+    cleaned = " ".join(html_lib.unescape(m.group(1)).replace("\xa0", " ").split()).strip()
+    if not cleaned:
+        return "none"
+    return redact_pii(cleaned)[:80]
+
+
 def _log_portal_exchange(
     portal: str,
     phase: str,
@@ -186,43 +245,39 @@ def _log_portal_exchange(
     resp: Any = None,
     exc: BaseException | None = None,
 ) -> None:
-    """Logs portal HTTP telemetry (status, redirect chain, timing, exception) with zero PII."""
-    safe_target = sanitize_portal_url_for_log(target_url)
+    """Logs portal HTTP telemetry: page (path only), status, redirect_path, and sanitized page_title only (zero PII)."""
+    safe_page = sanitize_portal_path_for_log(target_url)
     if resp is None and exc is not None:
         resp = getattr(exc, "response", None)
     raw_status = getattr(resp, "status_code", 0) if resp is not None else 0
     status_code = raw_status if isinstance(raw_status, int) else 0
-    final_url = (
-        sanitize_portal_url_for_log(getattr(resp, "url", ""))
-        if resp is not None
-        else "<none>"
-    )
-    redirects = format_redirect_chain(resp) if resp is not None else []
+    redirect_path = format_redirect_paths(resp, requested_url=target_url) if resp is not None else "none"
+    page_title = _extract_safe_page_title(resp)
     if exc is not None:
         exc_chain, exc_msg = _describe_exception_chain(exc)
         portal_logger.warning(
-            "portal_http_error portal=%s phase=%s method=%s url=%s status=%d final_url=%s redirects=%s elapsed_ms=%.1f exc=%s detail=%s",
+            "portal_http_error portal=%s phase=%s method=%s page=%s status=%d redirect_path=%s page_title=%r elapsed_ms=%.1f exc=%s detail=%s",
             portal,
             phase,
             method,
-            safe_target,
+            safe_page,
             status_code,
-            final_url,
-            redirects,
+            redirect_path,
+            page_title,
             elapsed_ms,
             exc_chain,
             exc_msg,
         )
     else:
         portal_logger.info(
-            "portal_http portal=%s phase=%s method=%s url=%s status=%d final_url=%s redirects=%s elapsed_ms=%.1f",
+            "portal_http portal=%s phase=%s method=%s page=%s status=%d redirect_path=%s page_title=%r elapsed_ms=%.1f",
             portal,
             phase,
             method,
-            safe_target,
+            safe_page,
             status_code,
-            final_url,
-            redirects,
+            redirect_path,
+            page_title,
             elapsed_ms,
         )
 
@@ -245,6 +300,7 @@ def build_portal_urls(
         "sz1_ca_marks": f"{s1}/ContinuousAssessment/CAMarksView",
         "sz1_ca_marks_oe": f"{s1}/ContinuousAssessment/CAMarksViewOE",
         "sz2_login": s2,
+        "sz2_menu": f"{s2}AttWfStudMenu.aspx",
         "sz2_profile": f"{s2}AttWfStudProfile.aspx",
         "sz2_photo": f"{s2}WfAttStudPhoto.aspx",
         "sz2_attendance": f"{s2}AttWfPercView.aspx",
@@ -289,9 +345,21 @@ _ASYNC_RETRYABLE_EXCEPTIONS = (
     httpx.RemoteProtocolError,
 )
 _SESSION_EXPIRED_TEXT_RE = re.compile(
-    r"(?:session\s+(?:has\s+)?expired|your\s+session\s+(?:has\s+)?timed\s*out|please\s+log\s*in\s+again|login\s+session\s+expired|unauthorized\s+access)",
+    r"(?:session\s+(?:has\s+)?expired|your\s+session\s+(?:has\s+)?timed\s*out|please\s+log\s*in\s+again|login\s+session\s+expired)",
     re.IGNORECASE,
 )
+
+
+def _is_sz2_unauthenticated_ora_error(status_code: int, html_text: str) -> bool:
+    """
+    Detects Studzone2's AttWfStudCourseSelection.aspx unauthenticated Oracle crash:
+    when ASP.NET_SessionId has no authenticated student, IIS returns HTTP 500 with
+    `ORA-01403: no data found` in `SRSC.ATTCPRSSTUDDETAILS1` instead of a 302 redirect.
+    """
+    if status_code != 500 or not html_text:
+        return False
+    low = html_text[:8192].lower()
+    return "ora-01403" in low and "attcprsstuddetails" in low
 
 
 def _compute_retry_delay(attempt: int, base_delay: float) -> float:
@@ -403,9 +471,16 @@ class PortalSessionExpiredError(PortalError):
 
     error_type: str = "session_expired"
 
-    def __init__(self, message: str, *, portal: Literal["sz1", "sz2", "both"] = "both") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        portal: Literal["sz1", "sz2", "both"] = "both",
+        confirmed: bool = True,
+    ) -> None:
         super().__init__(message)
         self.portal = portal
+        self.confirmed = confirmed
 
 
 class PortalUnavailableError(PortalError):
@@ -522,6 +597,9 @@ def _export_session_cookies(sess: requests.Session) -> list[dict[str, Any]]:
         for cookie in jar:
             if not getattr(cookie, "name", None):
                 continue
+            is_exp = getattr(cookie, "is_expired", None)
+            if callable(is_exp) and is_exp():
+                continue
             out.append(
                 {
                     "name": str(cookie.name),
@@ -567,8 +645,17 @@ class PortalSessions:
     delay_seconds: float = 0.25
     timeout_seconds: int = 25
     config: PortalConfig = field(default_factory=PortalConfig)
+    sz2_referer: str = ""
+    sz2_menu_warmed: bool = False
     _sz1_last_req: float = 0.0
     _sz2_last_req: float = 0.0
+
+    def __post_init__(self) -> None:
+        landing = str(getattr(self.sz2, "_sz2_landing_url", "") or "").strip()
+        if landing and not self.sz2_referer:
+            self.sz2_referer = landing
+        if self.sz2_referer and "attwfstudmenu.aspx" in self.sz2_referer.lower():
+            self.sz2_menu_warmed = True
 
     def url(self, key: str) -> str:
         return self.config.urls()[key]
@@ -580,12 +667,33 @@ class PortalSessions:
             c2 = _export_session_cookies(self.sz2)
         return {"sz1": c1, "sz2": c2}
 
+    def replace_portal_client(
+        self, portal: Literal["sz1", "sz2"], new_client: requests.Session
+    ) -> requests.Session:
+        """Replaces only one portal's isolated session, leaving the other portal untouched."""
+        if portal == "sz1":
+            with self.sz1_lock:
+                old = self.sz1
+                self.sz1 = new_client
+                self._sz1_last_req = 0.0
+                return old
+        with self.sz2_lock:
+            old = self.sz2
+            self.sz2 = new_client
+            self._sz2_last_req = 0.0
+            landing = str(getattr(new_client, "_sz2_landing_url", "") or "").strip()
+            self.sz2_referer = landing
+            self.sz2_menu_warmed = bool(landing and "attwfstudmenu.aspx" in landing.lower())
+            return old
+
     @classmethod
     def from_serialized_cookies(
         cls,
         roll_number: str,
         cookies: dict[str, list[dict[str, Any]]],
         portal_config: PortalConfig | None = None,
+        *,
+        sz2_referer: str = "",
     ) -> "PortalSessions":
         cfg = portal_config or PortalConfig()
         return cls(
@@ -597,6 +705,7 @@ class PortalSessions:
             delay_seconds=cfg.delay_seconds,
             timeout_seconds=cfg.timeout_seconds,
             config=cfg,
+            sz2_referer=sz2_referer,
         )
 
     def _request_with_readonly_backoff(
@@ -652,6 +761,10 @@ class PortalSessions:
                     f"Studzone{'1' if portal == 'sz1' else '2'} session expired (HTTP {status_code}).",
                     portal=portal,
                 )
+            if portal == "sz2" and _is_sz2_unauthenticated_ora_error(
+                status_code, getattr(resp, "text", "") or ""
+            ):
+                raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
             if status_code in _RETRYABLE_HTTP_STATUSES and attempt < retries_limit:
                 time.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
@@ -725,30 +838,85 @@ class PortalSessions:
             self._sz1_last_req = time.monotonic()
             return resp
 
-    def get_sz2(self, url: str, *, headers: dict[str, str] | None = None) -> requests.Response:
+    def get_sz2(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+    ) -> requests.Response:
         resp = self._request_with_readonly_backoff(
-            lambda: self.get_sz2_raw(url, headers=headers),
+            lambda: self.get_sz2_raw(url, headers=headers, timeout_seconds=timeout_seconds),
             portal="sz2",
             target_url=url,
             method="GET",
+            max_retries=max_retries,
         )
         resp.raise_for_status()
         return resp
 
     def get_sz2_raw(
-        self, url: str, *, headers: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> requests.Response:
         with self.sz2_lock:
             self._polite_wait(is_sz1=False)
             kwargs: dict[str, Any] = {
                 "verify": self.config.verify_tls,
-                "timeout": self.timeout_seconds,
+                "timeout": timeout_seconds if timeout_seconds is not None else self.timeout_seconds,
             }
             if headers:
                 kwargs["headers"] = headers
             resp = self.sz2.get(url, **kwargs)
             self._sz2_last_req = time.monotonic()
             return resp
+
+    def post_sz2_readonly_raw(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> requests.Response:
+        """Strictly read-only ASP.NET WebForms postback (e.g. notice/'Ok' confirmation)."""
+        with self.sz2_lock:
+            self._polite_wait(is_sz1=False)
+            kwargs: dict[str, Any] = {
+                "data": data,
+                "verify": self.config.verify_tls,
+                "timeout": timeout_seconds if timeout_seconds is not None else self.timeout_seconds,
+            }
+            if headers:
+                kwargs["headers"] = headers
+            resp = self.sz2.post(url, **kwargs)
+            self._sz2_last_req = time.monotonic()
+            return resp
+
+    def post_sz2_readonly(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+    ) -> requests.Response:
+        resp = self._request_with_readonly_backoff(
+            lambda: self.post_sz2_readonly_raw(
+                url, data=data, headers=headers, timeout_seconds=timeout_seconds
+            ),
+            portal="sz2",
+            target_url=url,
+            method="POST",
+            max_retries=max_retries,
+        )
+        resp.raise_for_status()
+        return resp
 
     def _polite_wait(self, *, is_sz1: bool) -> None:
         last = self._sz1_last_req if is_sz1 else self._sz2_last_req
@@ -838,7 +1006,8 @@ def resolve_portal_image_url(
 
 
 def _is_sz1_login_html(html_text: str, final_url: str = "", sz1_base: str = STUDZONE1_BASE) -> bool:
-    """Detects whether a studzone1 response is a login redirect / expired session / CAPTCHA."""
+    """Detects whether a studzone1 response is a login redirect / expired session / CAPTCHA.
+    Never treats ordinary error pages or unpublished data pages as session expiry."""
     base = sz1_base.rstrip("/").lower()
     if final_url:
         norm_url = final_url.split("?", 1)[0].rstrip("/").lower()
@@ -846,7 +1015,8 @@ def _is_sz1_login_html(html_text: str, final_url: str = "", sz1_base: str = STUD
             base,
             f"{base}/home/index",
             f"{base}/account/login",
-        ) or norm_url.endswith("/login"):
+            f"{base}/login/studlogin",
+        ) or norm_url.endswith("/login") or norm_url.endswith("/login/studlogin"):
             return True
     if not html_text:
         return False
@@ -861,11 +1031,168 @@ def _is_sz1_login_html(html_text: str, final_url: str = "", sz1_base: str = STUD
             return True
     if "captcha" in low and detect_active_captcha(html_text):
         return True
+    if detect_broken_html(html_text) is not None:
+        return False
     if _SESSION_EXPIRED_TEXT_RE.search(html_text[:8192]) and not any(
-        m in low for m in ("student-info", "profile-card", "<table")
+        m in low
+        for m in (
+            "student-info",
+            "profile-card",
+            "<table",
+            "yet to be published",
+            "not yet published",
+            "no data available",
+            "on process",
+        )
     ):
         return True
     return False
+
+
+_SZ2_JS_LOGIN_REDIRECT_RE = re.compile(
+    r"(?:window\.)?location(?:\.href|\.replace)?\s*(?:=|\()\s*['\"][^'\"]*(?:attwfloginpage|frmlogin|login)\.aspx",
+    re.IGNORECASE,
+)
+_SZ2_NOTICE_OK_BTN_RE = re.compile(
+    r"^(?:ok|okay|continue|proceed|view|i\s+agree|accept|next)$",
+    re.IGNORECASE,
+)
+_SZ2_FORBIDDEN_BTN_NAME_RE = re.compile(
+    r"(?:signout|logout|cancel|delete|remove|reset|link|login|refresh|back)",
+    re.IGNORECASE,
+)
+_SZ2_UNPUBLISHED_TEXT_RE = re.compile(
+    r"(?:yet\s+to\s+be\s+published|not\s+yet\s+published|timetable\s+(?:is\s+)?not\s+(?:yet\s+)?(?:available|published)|no\s+(?:exam\s+)?(?:timetable|records|data)\s+(?:found|available|published))",
+    re.IGNORECASE,
+)
+_SZ2_NOTICE_PROMPT_RE = re.compile(
+    r"(?:important\s+(?:notice|instruction)|examination\s+instruction|click\s+['\"]?ok['\"]?|press\s+['\"]?ok['\"]?|acknowledge|please\s+read\s+(?:carefully|the\s+following)|proceed\s+to\s+view|continue\s+to\s+view)",
+    re.IGNORECASE,
+)
+
+
+def _origin_from_url(url: str) -> str:
+    parsed = urlsplit((url or "").strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc}"
+    return ""
+
+
+def _sz2_nav_headers(
+    sessions: Any,
+    *,
+    referer_override: str = "",
+    include_origin: bool = False,
+) -> dict[str, str]:
+    ref = (referer_override or getattr(sessions, "sz2_referer", "") or "").strip()
+    if not ref:
+        try:
+            ref = sessions.url("sz2_menu")
+        except Exception:
+            ref = STUDZONE2_BASE
+    headers: dict[str, str] = {"Referer": ref}
+    if include_origin:
+        origin = _origin_from_url(ref)
+        if origin:
+            headers["Origin"] = origin
+    return headers
+
+
+def _record_sz2_referer(sessions: Any, page_url: str, *, sz2_base: str) -> None:
+    clean = (page_url or "").strip().split("?", 1)[0].split("#", 1)[0]
+    if not clean:
+        return
+    if _is_sz2_login_html("", clean, sz2_base):
+        return
+    try:
+        sessions.sz2_referer = clean
+        if "attwfstudmenu.aspx" in clean.lower():
+            sessions.sz2_menu_warmed = True
+    except Exception:
+        pass
+
+
+def _exam_timetable_timeout(sessions: Any) -> float:
+    base_timeout = float(getattr(sessions, "timeout_seconds", 20) or 20)
+    # Studzone2's FrmEpsTimetable.aspx Oracle query routinely takes 13-22s on the live portal;
+    # extend timeout when running with normal production timeouts while preserving fast test timeouts.
+    if base_timeout >= 15.0:
+        return max(base_timeout, 35.0)
+    return base_timeout
+
+
+def _is_sz2_menu_html(html_text: str, final_url: str = "", sz2_base: str = STUDZONE2_BASE) -> bool:
+    if final_url and "attwfstudmenu.aspx" in final_url.lower():
+        return True
+    if not html_text:
+        return False
+    low = html_text.lower()
+    if 'id="dgresult"' in low:
+        return False
+    return "title1_menu1" in low and "frmepstimetable.aspx" in low
+
+
+def _extract_sz2_notice_ok_postback(
+    html_text: str,
+    page_url: str,
+    *,
+    allowed_host: str,
+    sz2_base: str,
+) -> tuple[str, dict[str, str]] | None:
+    """
+    Detects a read-only Studzone2 notice / confirmation interstitial before the exam timetable
+    table (with fresh ASP.NET hidden fields and an 'Ok'/'Continue'/'Proceed' submit button).
+    Returns `(action_url, post_payload)` or `None`.
+    NEVER triggers if the page already has a populated exam timetable, is a login page,
+    is broken HTML, or is an explicit unpublished timetable message without a notice prompt.
+    """
+    if not html_text or _is_sz2_login_html(html_text, page_url, sz2_base):
+        return None
+    if detect_broken_html(html_text) is not None:
+        return None
+
+    soup = BeautifulSoup(html_text, "lxml")
+    form = soup.find("form")
+    if form is None:
+        return None
+
+    method = (form.get("method") or "post").strip().lower()
+    if method != "post":
+        return None
+
+    action_url = _resolve_same_host_portal_url(form.get("action") or "", page_url, allowed_host)
+    if not action_url:
+        return None
+    sz2_path = (urlsplit(sz2_base).path or "/studzone2/").rstrip("/").lower() + "/"
+    if not urlsplit(action_url).path.lower().startswith(sz2_path):
+        return None
+
+    page_text = " ".join(soup.get_text(" ", strip=True).split())
+    if _SZ2_UNPUBLISHED_TEXT_RE.search(page_text) and not _SZ2_NOTICE_PROMPT_RE.search(page_text):
+        return None
+
+    # Find a single safe read-only confirmation button ('Ok', 'Continue', 'Proceed', etc.)
+    btn_name = ""
+    btn_val = ""
+    for inp in form.find_all(["input", "button"]):
+        itype = (inp.get("type") or ("submit" if inp.name == "button" else "")).strip().lower()
+        if itype not in ("submit", "image"):
+            continue
+        name = (inp.get("name") or "").strip()
+        val = (inp.get("value") or inp.get_text(" ", strip=True) or "").strip()
+        if not name or _SZ2_FORBIDDEN_BTN_NAME_RE.search(name):
+            continue
+        if _SZ2_NOTICE_OK_BTN_RE.fullmatch(val):
+            btn_name = name
+            btn_val = val or "Ok"
+            break
+
+    if not btn_name:
+        return None
+
+    payload = _extract_form_hidden_inputs(form, soup)
+    payload[btn_name] = btn_val
+    return action_url, payload
 
 
 def _is_sz2_login_html(
@@ -873,6 +1200,8 @@ def _is_sz2_login_html(
     final_url: str = "",
     sz2_base: str = STUDZONE2_BASE,
 ) -> bool:
+    """Detects whether a studzone2 response is a login redirect / expired session.
+    Never treats ordinary error pages or unpublished/on-process pages as session expiry."""
     base = sz2_base.rstrip("/").lower()
     if final_url:
         norm_url = final_url.split("?", 1)[0].rstrip("/").lower()
@@ -881,15 +1210,29 @@ def _is_sz2_login_html(
             f"{base}/default.aspx",
             f"{base}/login.aspx",
             f"{base}/frmlogin.aspx",
-        ) or norm_url.endswith("/login.aspx"):
+            f"{base}/attwfloginpage.aspx",
+        ) or norm_url.endswith("/login.aspx") or norm_url.endswith("/attwfloginpage.aspx"):
             return True
     if not html_text:
         return False
     low = html_text.lower()
     if "txtpwdcheck" in low and "txtusercheck" in low:
         return True
+    if detect_broken_html(html_text) is not None:
+        return False
+    if _SZ2_JS_LOGIN_REDIRECT_RE.search(html_text[:8192]) and 'id="dgresult"' not in low:
+        return True
     if _SESSION_EXPIRED_TEXT_RE.search(html_text[:8192]) and not any(
-        m in low for m in ("id=\"pdgcourse\"", "id=\"dgresult\"", "id=\"itstud\"", "id=\"prettydatagrid3\"")
+        m in low
+        for m in (
+            'id="pdgcourse"',
+            'id="dgresult"',
+            'id="itstud"',
+            'id="prettydatagrid3"',
+            "on process",
+            "not yet published",
+            "yet to be published",
+        )
     ):
         return True
     return False
@@ -1084,6 +1427,10 @@ def login_studzone1(
             }
         )
         action = urljoin(r1.url, form.get("action") or "")
+        post_headers: dict[str, str] = {"Referer": r1.url}
+        origin = _origin_from_url(r1.url)
+        if origin:
+            post_headers["Origin"] = origin
 
         if delay_seconds > 0:
             time.sleep(delay_seconds)
@@ -1093,6 +1440,7 @@ def login_studzone1(
             r2 = session.post(
                 action,
                 data=payload,
+                headers=post_headers,
                 verify=cfg.verify_tls,
                 timeout=timeout_seconds,
                 allow_redirects=True,
@@ -1246,6 +1594,10 @@ def login_studzone2(
         )
 
         action = urljoin(r1.url, form.get("action") or "")
+        post_headers: dict[str, str] = {"Referer": r1.url}
+        origin = _origin_from_url(r1.url)
+        if origin:
+            post_headers["Origin"] = origin
 
         if delay_seconds > 0:
             time.sleep(delay_seconds)
@@ -1255,6 +1607,7 @@ def login_studzone2(
             r2 = session.post(
                 action,
                 data=payload,
+                headers=post_headers,
                 verify=cfg.verify_tls,
                 timeout=timeout_seconds,
                 allow_redirects=True,
@@ -1335,6 +1688,24 @@ def login_studzone2(
                 )
             # NEVER retry wrong passwords!
             raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
+
+        broken2 = detect_broken_html(r2.text)
+        if broken2 is not None:
+            raise PortalUnavailableError(
+                "PSG Tech Studzone2 returned an error page during sign-in. Please try again shortly.",
+                error_type=broken2[0],
+            )
+
+        r2_check_url = (getattr(r2, "url", "") or "") if getattr(r2, "history", None) else ""
+        if _is_sz2_login_html(r2.text, r2_check_url, cfg.sz2_base):
+            raise PortalUnavailableError(
+                "PSG Tech Studzone2 did not establish a valid session during sign-in. Please try again shortly.",
+                error_type="session_expired",
+            )
+
+        landing_url = str(getattr(r2, "url", "") or "").strip()
+        if landing_url and not _is_sz2_login_html("", landing_url, cfg.sz2_base):
+            setattr(session, "_sz2_landing_url", landing_url.split("?", 1)[0])
 
         return session
 
@@ -1433,14 +1804,15 @@ def _fetch_photo_candidate(
 
     url_pattern = sanitize_photo_url_pattern(resolved_url)
     path_low = urlsplit(resolved_url).path.lower()
+    # Strictly isolate cookies per portal — never send sz1 cookies to /studzone2/ or vice versa.
     if path_low.startswith("/studzone2/"):
-        attempts = [("sz2", sessions.get_sz2_raw), ("sz1", sessions.get_sz1_raw)]
+        attempts = [("sz2", sessions.get_sz2_raw)]
     elif path_low.startswith("/studzone/"):
-        attempts = [("sz1", sessions.get_sz1_raw), ("sz2", sessions.get_sz2_raw)]
+        attempts = [("sz1", sessions.get_sz1_raw)]
     elif preferred_portal == "sz1":
-        attempts = [("sz1", sessions.get_sz1_raw), ("sz2", sessions.get_sz2_raw)]
+        attempts = [("sz1", sessions.get_sz1_raw)]
     else:
-        attempts = [("sz2", sessions.get_sz2_raw), ("sz1", sessions.get_sz1_raw)]
+        attempts = [("sz2", sessions.get_sz2_raw)]
 
     req_headers = {
         "Referer": page_url,
@@ -1611,12 +1983,13 @@ def fetch_profile_and_photo(
         sz1_data = None
 
     try:
-        r2 = sessions.get_sz2(sessions.url("sz2_profile"))
+        r2 = sessions.get_sz2(sessions.url("sz2_profile"), headers=_sz2_nav_headers(sessions))
         if not last_http_status:
             last_http_status = int(getattr(r2, "status_code", 200) or 200)
         sz2_page_url = getattr(r2, "url", None) or sessions.url("sz2_profile")
         if _is_sz2_login_html(r2.text, sz2_page_url, sessions.config.sz2_base):
             raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        _record_sz2_referer(sessions, sz2_page_url, sz2_base=sessions.config.sz2_base)
         broken2 = detect_broken_html(r2.text)
         if broken2 is not None:
             if not last_err_type:
@@ -1819,14 +2192,19 @@ def fetch_attendance(
                     error_type="changed_html",
                     http_status=http_status,
                 )
+            # Optional secondary lookup on Studzone2 to capture informational text
+            # like "On Process.....". Studzone1 already returned a valid `not_published`
+            # page, so a Studzone2 session expiry or redirect here must NEVER turn
+            # unpublished attendance into a sync error.
             try:
                 r2 = sessions.get_sz2(sessions.url("sz2_attendance"))
-                if _is_sz2_login_html(r2.text, getattr(r2, "url", "") or "", sessions.config.sz2_base):
-                    raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
-                sz2_msg = parse_studzone2_attendance_status(r2.text)
-                if sz2_msg:
-                    result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
-            except (PortalThrottledError, PortalSessionExpiredError):
+                if not _is_sz2_login_html(
+                    r2.text, getattr(r2, "url", "") or "", sessions.config.sz2_base
+                ):
+                    sz2_msg = parse_studzone2_attendance_status(r2.text)
+                    if sz2_msg:
+                        result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
+            except PortalThrottledError:
                 raise
             except Exception:
                 pass
@@ -2162,19 +2540,216 @@ def fetch_ca_timetable(sessions: PortalSessions) -> dict[str, Any]:
         )
 
 
-def fetch_exam_timetable(sessions: PortalSessions) -> dict[str, Any]:
+def _ensure_sz2_menu_context(sessions: PortalSessions) -> None:
+    """
+    Follows the browser's read-only navigation through Studzone2's authenticated menu page
+    (`/studzone2/AttWfStudMenu.aspx`) once per session so subsequent exam pages carry a real
+    Studzone2 Referer and session state. Confirms session expiry immediately if the menu
+    itself redirects to login.
+    """
+    if getattr(sessions, "sz2_menu_warmed", False):
+        return
+    menu_url = sessions.url("sz2_menu")
+    ref = getattr(sessions, "sz2_referer", "") or sessions.url("sz2_login")
     try:
-        resp = sessions.get_sz2(sessions.url("sz2_exam_timetable"))
+        resp = sessions._request_with_readonly_backoff(
+            lambda: sessions.get_sz2_raw(menu_url, headers={"Referer": ref}),
+            portal="sz2",
+            target_url=menu_url,
+            method="GET",
+            max_retries=0,
+        )
+    except (PortalThrottledError, PortalSessionExpiredError):
+        raise
+    except Exception:
+        return
+
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    final_url = str(getattr(resp, "url", "") or menu_url)
+    if status_code == 404:
+        sessions.sz2_menu_warmed = True
+        return
+    if status_code == 200:
+        if _is_sz2_login_html(getattr(resp, "text", "") or "", final_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        if detect_broken_html(getattr(resp, "text", "") or "") is None:
+            _record_sz2_referer(sessions, final_url, sz2_base=sessions.config.sz2_base)
+            sessions.sz2_menu_warmed = True
+
+
+def _verify_sz2_session_alive(sessions: PortalSessions) -> bool:
+    """
+    Confirms whether the Studzone2 portal login itself is still authenticated before
+    declaring the whole Studzone2 session expired from a single failing page.
+    Returns True if Studzone2 is still authenticated, False if the login is confirmed expired.
+    """
+    for url_key in ("sz2_menu", "sz2_profile"):
+        probe_url = sessions.url(url_key)
+        try:
+            resp = sessions._request_with_readonly_backoff(
+                lambda u=probe_url: sessions.get_sz2_raw(
+                    u, headers={"Referer": sessions.sz2_referer or sessions.url("sz2_login")}
+                ),
+                portal="sz2",
+                target_url=probe_url,
+                method="GET",
+                max_retries=0,
+            )
+        except PortalSessionExpiredError:
+            return False
+        except PortalThrottledError:
+            raise
+        except Exception:
+            # Network/transient issue during probe: do not falsely claim session expired
+            return True
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        final_url = str(getattr(resp, "url", "") or probe_url)
+        if status_code == 404 and url_key == "sz2_menu":
+            continue
+        if status_code in (401, 403):
+            return False
+        if status_code == 200:
+            body = getattr(resp, "text", "") or ""
+            if _is_sz2_login_html(body, final_url, sessions.config.sz2_base):
+                return False
+            if detect_broken_html(body) is None:
+                _record_sz2_referer(sessions, final_url, sz2_base=sessions.config.sz2_base)
+                return True
+        return False
+    return False
+
+
+def fetch_exam_timetable(sessions: PortalSessions) -> dict[str, Any]:
+    target_url = sessions.url("sz2_exam_timetable")
+    tt_timeout = _exam_timetable_timeout(sessions)
+
+    def _get_once() -> requests.Response:
+        return sessions.get_sz2(
+            target_url,
+            headers=_sz2_nav_headers(sessions),
+            timeout_seconds=tt_timeout,
+        )
+
+    def _handle_possible_redirect(http_status: int) -> requests.Response | dict[str, Any]:
+        alive = _verify_sz2_session_alive(sessions)
+        if not alive:
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        # Studzone2 login itself is still valid — retry once with refreshed menu Referer
+        retry_resp = _get_once()
+        retry_status = int(getattr(retry_resp, "status_code", 200) or 200)
+        retry_url = str(getattr(retry_resp, "url", "") or target_url)
+        if _is_sz2_login_html(retry_resp.text, retry_url, sessions.config.sz2_base):
+            return make_result(
+                "error",
+                None,
+                "Semester exam timetable could not be loaded from Studzone2 right now. Click Retry to try again.",
+                error_type="page_redirect",
+                http_status=retry_status or http_status,
+                page="/studzone2/FrmEpsTimetable.aspx",
+            )
+        return retry_resp
+
+    try:
+        _ensure_sz2_menu_context(sessions)
+        try:
+            resp = _get_once()
+        except PortalSessionExpiredError as exc:
+            recovered = _handle_possible_redirect(401)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+
         http_status = int(getattr(resp, "status_code", 200) or 200)
-        page_url = getattr(resp, "url", "") or sessions.url("sz2_exam_timetable")
+        page_url = str(getattr(resp, "url", "") or target_url)
         if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
-            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            recovered = _handle_possible_redirect(http_status)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+            http_status = int(getattr(resp, "status_code", 200) or 200)
+            page_url = str(getattr(resp, "url", "") or target_url)
+
+        _record_sz2_referer(sessions, page_url, sz2_base=sessions.config.sz2_base)
         broken = detect_broken_html(resp.text)
         if broken is not None:
             return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+
         parsed = parse_semester_exam_timetable(resp.text)
+        if parsed["status"] != "ready":
+            notice_post = _extract_sz2_notice_ok_postback(
+                resp.text,
+                page_url,
+                allowed_host=sessions.config.allowed_host(),
+                sz2_base=sessions.config.sz2_base,
+            )
+            if notice_post is not None:
+                post_url, post_payload = notice_post
+                post_headers = _sz2_nav_headers(
+                    sessions, referer_override=page_url, include_origin=True
+                )
+                try:
+                    post_resp = sessions.post_sz2_readonly(
+                        post_url,
+                        data=post_payload,
+                        headers=post_headers,
+                        timeout_seconds=tt_timeout,
+                    )
+                except PortalSessionExpiredError:
+                    if not _verify_sz2_session_alive(sessions):
+                        raise PortalSessionExpiredError(
+                            "Studzone2 session expired.", portal="sz2", confirmed=True
+                        )
+                    return make_result(
+                        "error",
+                        None,
+                        "Semester exam timetable could not be loaded after the notice page. Click Retry to try again.",
+                        error_type="page_redirect",
+                        http_status=401,
+                        page="/studzone2/FrmEpsTimetable.aspx",
+                    )
+
+                post_status = int(getattr(post_resp, "status_code", 200) or 200)
+                post_final_url = str(getattr(post_resp, "url", "") or post_url)
+                if _is_sz2_login_html(post_resp.text, post_final_url, sessions.config.sz2_base):
+                    if not _verify_sz2_session_alive(sessions):
+                        raise PortalSessionExpiredError(
+                            "Studzone2 session expired.", portal="sz2", confirmed=True
+                        )
+                    return make_result(
+                        "error",
+                        None,
+                        "Semester exam timetable could not be loaded after the notice page. Click Retry to try again.",
+                        error_type="page_redirect",
+                        http_status=post_status,
+                        page="/studzone2/FrmEpsTimetable.aspx",
+                    )
+                if _is_sz2_menu_html(post_resp.text, post_final_url, sessions.config.sz2_base):
+                    _record_sz2_referer(sessions, post_final_url, sz2_base=sessions.config.sz2_base)
+                    return make_result(
+                        "not_published",
+                        [],
+                        "Yet to be Published",
+                        http_status=post_status,
+                    )
+                broken_post = detect_broken_html(post_resp.text)
+                if broken_post is not None:
+                    return make_result(
+                        "error", None, broken_post[1], error_type=broken_post[0], http_status=post_status
+                    )
+                _record_sz2_referer(sessions, post_final_url, sz2_base=sessions.config.sz2_base)
+                resp = post_resp
+                http_status = post_status
+                parsed = parse_semester_exam_timetable(post_resp.text)
+
         if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
-            resp.text, portal="sz2", expected_markers=("dgresult", "lblexamname", "exam")
+            resp.text,
+            portal="sz2",
+            expected_markers=("dgresult", "lblexamname", "exam", "timetable", "notice", "instructions"),
         ):
             return make_result(
                 "error",
@@ -2199,12 +2774,51 @@ def fetch_exam_timetable(sessions: PortalSessions) -> dict[str, Any]:
 
 
 def fetch_seating(sessions: PortalSessions) -> dict[str, Any]:
+    target_url = sessions.url("sz2_seating")
+
+    def _get_once() -> requests.Response:
+        return sessions.get_sz2(target_url, headers=_sz2_nav_headers(sessions))
+
+    def _handle_possible_redirect(http_status: int) -> requests.Response | dict[str, Any]:
+        if not _verify_sz2_session_alive(sessions):
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        retry_resp = _get_once()
+        retry_status = int(getattr(retry_resp, "status_code", 200) or 200)
+        retry_url = str(getattr(retry_resp, "url", "") or target_url)
+        if _is_sz2_login_html(retry_resp.text, retry_url, sessions.config.sz2_base):
+            return make_result(
+                "error",
+                None,
+                "Exam hall seating could not be loaded from Studzone2 right now. Click Retry to try again.",
+                error_type="page_redirect",
+                http_status=retry_status or http_status,
+                page="/studzone2/EpsWfSeating.aspx",
+            )
+        return retry_resp
+
     try:
-        resp = sessions.get_sz2(sessions.url("sz2_seating"))
+        _ensure_sz2_menu_context(sessions)
+        try:
+            resp = _get_once()
+        except PortalSessionExpiredError:
+            recovered = _handle_possible_redirect(401)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+
         http_status = int(getattr(resp, "status_code", 200) or 200)
-        page_url = getattr(resp, "url", "") or sessions.url("sz2_seating")
+        page_url = str(getattr(resp, "url", "") or target_url)
         if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
-            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            recovered = _handle_possible_redirect(http_status)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+            http_status = int(getattr(resp, "status_code", 200) or 200)
+            page_url = str(getattr(resp, "url", "") or target_url)
+
+        _record_sz2_referer(sessions, page_url, sz2_base=sessions.config.sz2_base)
         broken = detect_broken_html(resp.text)
         if broken is not None:
             return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
@@ -2246,11 +2860,12 @@ def fetch_grades(
 
     try:
         if raw_cs_html is None:
-            r_cs = sessions.get_sz2(sessions.url("sz2_grades"))
+            r_cs = sessions.get_sz2(sessions.url("sz2_grades"), headers=_sz2_nav_headers(sessions))
             last_http_status = int(getattr(r_cs, "status_code", 200) or 200)
             cs_url = getattr(r_cs, "url", "") or sessions.url("sz2_grades")
             if _is_sz2_login_html(r_cs.text, cs_url, sessions.config.sz2_base):
                 raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            _record_sz2_referer(sessions, cs_url, sz2_base=sessions.config.sz2_base)
             raw_cs_html = r_cs.text
         else:
             cs_url = sessions.url("sz2_grades")
@@ -2276,12 +2891,15 @@ def fetch_grades(
         cs_parsed = None
 
     try:
-        r_prov = sessions.get_sz2(sessions.url("sz2_exam_result"))
+        r_prov = sessions.get_sz2(
+            sessions.url("sz2_exam_result"), headers=_sz2_nav_headers(sessions)
+        )
         if not last_http_status:
             last_http_status = int(getattr(r_prov, "status_code", 200) or 200)
         prov_url = getattr(r_prov, "url", "") or sessions.url("sz2_exam_result")
         if _is_sz2_login_html(r_prov.text, prov_url, sessions.config.sz2_base):
             raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        _record_sz2_referer(sessions, prov_url, sz2_base=sessions.config.sz2_base)
         broken_p = detect_broken_html(r_prov.text)
         if broken_p is not None:
             if not last_err_type:
@@ -2490,6 +3108,9 @@ def _export_httpx_cookies(client: httpx.AsyncClient) -> list[dict[str, Any]]:
         for cookie in jar:
             if not getattr(cookie, "name", None):
                 continue
+            is_exp = getattr(cookie, "is_expired", None)
+            if callable(is_exp) and is_exp():
+                continue
             out.append(
                 {
                     "name": str(cookie.name),
@@ -2533,8 +3154,17 @@ class AsyncPortalSessions:
     timeout_seconds: int = 20
     config: PortalConfig = field(default_factory=PortalConfig)
     connection_cap: PortalConnectionCap | None = None
+    sz2_referer: str = ""
+    sz2_menu_warmed: bool = False
     _sz1_last_req: float = 0.0
     _sz2_last_req: float = 0.0
+
+    def __post_init__(self) -> None:
+        landing = str(getattr(self.sz2, "_sz2_landing_url", "") or "").strip()
+        if landing and not self.sz2_referer:
+            self.sz2_referer = landing
+        if self.sz2_referer and "attwfstudmenu.aspx" in self.sz2_referer.lower():
+            self.sz2_menu_warmed = True
 
     def url(self, key: str) -> str:
         return self.config.urls()[key]
@@ -2545,6 +3175,23 @@ class AsyncPortalSessions:
             "sz2": _export_httpx_cookies(self.sz2),
         }
 
+    def replace_portal_client(
+        self, portal: Literal["sz1", "sz2"], new_client: httpx.AsyncClient
+    ) -> httpx.AsyncClient:
+        """Replaces only one portal's isolated AsyncClient, keeping the other portal untouched."""
+        if portal == "sz1":
+            old = self.sz1
+            self.sz1 = new_client
+            self._sz1_last_req = 0.0
+            return old
+        old = self.sz2
+        self.sz2 = new_client
+        self._sz2_last_req = 0.0
+        landing = str(getattr(new_client, "_sz2_landing_url", "") or "").strip()
+        self.sz2_referer = landing
+        self.sz2_menu_warmed = bool(landing and "attwfstudmenu.aspx" in landing.lower())
+        return old
+
     @classmethod
     def from_serialized_cookies(
         cls,
@@ -2552,6 +3199,8 @@ class AsyncPortalSessions:
         cookies: dict[str, list[dict[str, Any]]],
         portal_config: PortalConfig | None = None,
         connection_cap: PortalConnectionCap | None = None,
+        *,
+        sz2_referer: str = "",
     ) -> "AsyncPortalSessions":
         cfg = portal_config or PortalConfig()
         return cls(
@@ -2562,6 +3211,7 @@ class AsyncPortalSessions:
             timeout_seconds=cfg.timeout_seconds,
             config=cfg,
             connection_cap=connection_cap,
+            sz2_referer=sz2_referer,
         )
 
     async def aclose(self) -> None:
@@ -2632,6 +3282,10 @@ class AsyncPortalSessions:
                     f"Studzone{'1' if portal == 'sz1' else '2'} session expired (HTTP {status_code}).",
                     portal=portal,
                 )
+            if portal == "sz2" and _is_sz2_unauthenticated_ora_error(
+                status_code, getattr(resp, "text", "") or ""
+            ):
+                raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
             if status_code in _RETRYABLE_HTTP_STATUSES and attempt < retries_limit:
                 await asyncio.sleep(_compute_retry_delay(attempt, base_delay))
                 continue
@@ -2692,23 +3346,90 @@ class AsyncPortalSessions:
         return resp
 
     async def get_sz2_raw(
-        self, url: str, *, headers: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> httpx.Response:
         async with self.sz2_lock:
             await self._polite_wait(is_sz1=False)
+            req_kwargs: dict[str, Any] = {}
+            if headers:
+                req_kwargs["headers"] = headers
+            if timeout_seconds is not None:
+                req_kwargs["timeout"] = httpx.Timeout(
+                    connect=min(10.0, float(timeout_seconds)),
+                    read=float(timeout_seconds),
+                    write=min(10.0, float(timeout_seconds)),
+                    pool=min(10.0, float(timeout_seconds)),
+                )
             async with _maybe_cap(self.connection_cap):
-                resp = await self.sz2.get(url, headers=headers)
+                resp = await self.sz2.get(url, **req_kwargs)
             self._sz2_last_req = time.monotonic()
             return resp
 
     async def get_sz2(
-        self, url: str, *, headers: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
     ) -> httpx.Response:
         resp = await self._request_with_readonly_backoff(
-            lambda: self.get_sz2_raw(url, headers=headers),
+            lambda: self.get_sz2_raw(url, headers=headers, timeout_seconds=timeout_seconds),
             portal="sz2",
             target_url=url,
             method="GET",
+            max_retries=max_retries,
+        )
+        resp.raise_for_status()
+        return resp
+
+    async def post_sz2_readonly_raw(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> httpx.Response:
+        """Strictly read-only ASP.NET WebForms postback (e.g. notice/'Ok' confirmation)."""
+        async with self.sz2_lock:
+            await self._polite_wait(is_sz1=False)
+            req_kwargs: dict[str, Any] = {"data": data}
+            if headers:
+                req_kwargs["headers"] = headers
+            if timeout_seconds is not None:
+                req_kwargs["timeout"] = httpx.Timeout(
+                    connect=min(10.0, float(timeout_seconds)),
+                    read=float(timeout_seconds),
+                    write=min(10.0, float(timeout_seconds)),
+                    pool=min(10.0, float(timeout_seconds)),
+                )
+            async with _maybe_cap(self.connection_cap):
+                resp = await self.sz2.post(url, **req_kwargs)
+            self._sz2_last_req = time.monotonic()
+            return resp
+
+    async def post_sz2_readonly(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
+    ) -> httpx.Response:
+        resp = await self._request_with_readonly_backoff(
+            lambda: self.post_sz2_readonly_raw(
+                url, data=data, headers=headers, timeout_seconds=timeout_seconds
+            ),
+            portal="sz2",
+            target_url=url,
+            method="POST",
+            max_retries=max_retries,
         )
         resp.raise_for_status()
         return resp
@@ -3027,6 +3748,10 @@ async def async_login_studzone2(
 
             r1_url = str(r1.url)
             action = urljoin(r1_url, form.get("action") or "")
+            post_headers: dict[str, str] = {"Referer": r1_url}
+            origin = _origin_from_url(r1_url)
+            if origin:
+                post_headers["Origin"] = origin
 
             if cfg.delay_seconds > 0:
                 await asyncio.sleep(cfg.delay_seconds)
@@ -3035,7 +3760,7 @@ async def async_login_studzone2(
             r2: httpx.Response | None = None
             try:
                 async with _maybe_cap(connection_cap):
-                    r2 = await client.post(action, data=payload)
+                    r2 = await client.post(action, data=payload, headers=post_headers)
                 _log_portal_exchange(
                     "studzone2",
                     "login_post",
@@ -3120,6 +3845,24 @@ async def async_login_studzone2(
                     )
                 # NEVER retry wrong passwords!
                 raise InvalidCredentialsError("Incorrect roll number or password on studzone2.")
+
+            broken2 = detect_broken_html(r2.text)
+            if broken2 is not None:
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone2 returned an error page during sign-in. Please try again shortly.",
+                    error_type=broken2[0],
+                )
+
+            r2_check_url = str(getattr(r2, "url", "") or "") if getattr(r2, "history", None) else ""
+            if _is_sz2_login_html(r2.text, r2_check_url, cfg.sz2_base):
+                raise PortalUnavailableError(
+                    "PSG Tech Studzone2 did not establish a valid session during sign-in. Please try again shortly.",
+                    error_type="session_expired",
+                )
+
+            landing_url = str(getattr(r2, "url", "") or "").strip()
+            if landing_url and not _is_sz2_login_html("", landing_url, cfg.sz2_base):
+                setattr(client, "_sz2_landing_url", landing_url.split("?", 1)[0])
 
             return client
 
@@ -3209,14 +3952,15 @@ async def _async_fetch_photo_candidate(
 
     url_pattern = sanitize_photo_url_pattern(resolved_url)
     path_low = urlsplit(resolved_url).path.lower()
+    # Strictly isolate cookies per portal — never send sz1 cookies to /studzone2/ or vice versa.
     if path_low.startswith("/studzone2/"):
-        attempts = [sessions.get_sz2_raw, sessions.get_sz1_raw]
+        attempts = [sessions.get_sz2_raw]
     elif path_low.startswith("/studzone/"):
-        attempts = [sessions.get_sz1_raw, sessions.get_sz2_raw]
+        attempts = [sessions.get_sz1_raw]
     elif preferred_portal == "sz1":
-        attempts = [sessions.get_sz1_raw, sessions.get_sz2_raw]
+        attempts = [sessions.get_sz1_raw]
     else:
-        attempts = [sessions.get_sz2_raw, sessions.get_sz1_raw]
+        attempts = [sessions.get_sz2_raw]
 
     req_headers = {"Referer": page_url, "Accept": IMAGE_ACCEPT_HEADER}
 
@@ -3318,12 +4062,13 @@ async def async_fetch_profile_and_photo(
         sz1_data = None
 
     try:
-        r2 = await sessions.get_sz2(sessions.url("sz2_profile"))
+        r2 = await sessions.get_sz2(sessions.url("sz2_profile"), headers=_sz2_nav_headers(sessions))
         if not last_http_status:
             last_http_status = int(getattr(r2, "status_code", 200) or 200)
         sz2_page_url = str(getattr(r2, "url", "") or sessions.url("sz2_profile"))
         if _is_sz2_login_html(r2.text, sz2_page_url, sessions.config.sz2_base):
             raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        _record_sz2_referer(sessions, sz2_page_url, sz2_base=sessions.config.sz2_base)
         broken2 = detect_broken_html(r2.text)
         if broken2 is not None:
             if not last_err_type:
@@ -3495,16 +4240,19 @@ async def async_fetch_attendance(
                     error_type="changed_html",
                     http_status=http_status,
                 )
+            # Optional secondary lookup on Studzone2 to capture informational text
+            # like "On Process.....". Studzone1 already returned a valid `not_published`
+            # page, so a Studzone2 session expiry or redirect here must NEVER turn
+            # unpublished attendance into a sync error.
             try:
                 r2 = await sessions.get_sz2(sessions.url("sz2_attendance"))
-                if _is_sz2_login_html(
+                if not _is_sz2_login_html(
                     r2.text, str(getattr(r2, "url", "") or ""), sessions.config.sz2_base
                 ):
-                    raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
-                sz2_msg = parse_studzone2_attendance_status(r2.text)
-                if sz2_msg:
-                    result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
-            except (PortalThrottledError, PortalSessionExpiredError):
+                    sz2_msg = parse_studzone2_attendance_status(r2.text)
+                    if sz2_msg:
+                        result["message"] = f"Portal status: {sz2_msg} Attendance is not yet published."
+            except PortalThrottledError:
                 raise
             except Exception:
                 pass
@@ -3824,19 +4572,216 @@ async def async_fetch_ca_timetable(sessions: AsyncPortalSessions) -> dict[str, A
         )
 
 
-async def async_fetch_exam_timetable(sessions: AsyncPortalSessions) -> dict[str, Any]:
+async def _async_ensure_sz2_menu_context(sessions: AsyncPortalSessions) -> None:
+    """
+    Follows the browser's read-only navigation through Studzone2's authenticated menu page
+    (`/studzone2/AttWfStudMenu.aspx`) once per session so subsequent exam pages carry a real
+    Studzone2 Referer and session state. Confirms session expiry immediately if the menu
+    itself redirects to login.
+    """
+    if getattr(sessions, "sz2_menu_warmed", False):
+        return
+    menu_url = sessions.url("sz2_menu")
+    ref = getattr(sessions, "sz2_referer", "") or sessions.url("sz2_login")
     try:
-        resp = await sessions.get_sz2(sessions.url("sz2_exam_timetable"))
+        resp = await sessions._request_with_readonly_backoff(
+            lambda: sessions.get_sz2_raw(menu_url, headers={"Referer": ref}),
+            portal="sz2",
+            target_url=menu_url,
+            method="GET",
+            max_retries=0,
+        )
+    except (PortalThrottledError, PortalSessionExpiredError):
+        raise
+    except Exception:
+        return
+
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    final_url = str(getattr(resp, "url", "") or menu_url)
+    if status_code == 404:
+        sessions.sz2_menu_warmed = True
+        return
+    if status_code == 200:
+        if _is_sz2_login_html(getattr(resp, "text", "") or "", final_url, sessions.config.sz2_base):
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        if detect_broken_html(getattr(resp, "text", "") or "") is None:
+            _record_sz2_referer(sessions, final_url, sz2_base=sessions.config.sz2_base)
+            sessions.sz2_menu_warmed = True
+
+
+async def _async_verify_sz2_session_alive(sessions: AsyncPortalSessions) -> bool:
+    """
+    Confirms whether the Studzone2 portal login itself is still authenticated before
+    declaring the whole Studzone2 session expired from a single failing page.
+    Returns True if Studzone2 is still authenticated, False if the login is confirmed expired.
+    """
+    for url_key in ("sz2_menu", "sz2_profile"):
+        probe_url = sessions.url(url_key)
+        try:
+            resp = await sessions._request_with_readonly_backoff(
+                lambda u=probe_url: sessions.get_sz2_raw(
+                    u, headers={"Referer": sessions.sz2_referer or sessions.url("sz2_login")}
+                ),
+                portal="sz2",
+                target_url=probe_url,
+                method="GET",
+                max_retries=0,
+            )
+        except PortalSessionExpiredError:
+            return False
+        except PortalThrottledError:
+            raise
+        except Exception:
+            # Network/transient issue during probe: do not falsely claim session expired
+            return True
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        final_url = str(getattr(resp, "url", "") or probe_url)
+        if status_code == 404 and url_key == "sz2_menu":
+            continue
+        if status_code in (401, 403):
+            return False
+        if status_code == 200:
+            body = getattr(resp, "text", "") or ""
+            if _is_sz2_login_html(body, final_url, sessions.config.sz2_base):
+                return False
+            if detect_broken_html(body) is None:
+                _record_sz2_referer(sessions, final_url, sz2_base=sessions.config.sz2_base)
+                return True
+        return False
+    return False
+
+
+async def async_fetch_exam_timetable(sessions: AsyncPortalSessions) -> dict[str, Any]:
+    target_url = sessions.url("sz2_exam_timetable")
+    tt_timeout = _exam_timetable_timeout(sessions)
+
+    async def _get_once() -> httpx.Response:
+        return await sessions.get_sz2(
+            target_url,
+            headers=_sz2_nav_headers(sessions),
+            timeout_seconds=tt_timeout,
+        )
+
+    async def _handle_possible_redirect(http_status: int) -> httpx.Response | dict[str, Any]:
+        alive = await _async_verify_sz2_session_alive(sessions)
+        if not alive:
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        # Studzone2 login itself is still valid — retry once with refreshed menu Referer
+        retry_resp = await _get_once()
+        retry_status = int(getattr(retry_resp, "status_code", 200) or 200)
+        retry_url = str(getattr(retry_resp, "url", "") or target_url)
+        if _is_sz2_login_html(retry_resp.text, retry_url, sessions.config.sz2_base):
+            return make_result(
+                "error",
+                None,
+                "Semester exam timetable could not be loaded from Studzone2 right now. Click Retry to try again.",
+                error_type="page_redirect",
+                http_status=retry_status or http_status,
+                page="/studzone2/FrmEpsTimetable.aspx",
+            )
+        return retry_resp
+
+    try:
+        await _async_ensure_sz2_menu_context(sessions)
+        try:
+            resp = await _get_once()
+        except PortalSessionExpiredError:
+            recovered = await _handle_possible_redirect(401)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+
         http_status = int(getattr(resp, "status_code", 200) or 200)
-        page_url = str(getattr(resp, "url", "") or sessions.url("sz2_exam_timetable"))
+        page_url = str(getattr(resp, "url", "") or target_url)
         if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
-            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            recovered = await _handle_possible_redirect(http_status)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+            http_status = int(getattr(resp, "status_code", 200) or 200)
+            page_url = str(getattr(resp, "url", "") or target_url)
+
+        _record_sz2_referer(sessions, page_url, sz2_base=sessions.config.sz2_base)
         broken = detect_broken_html(resp.text)
         if broken is not None:
             return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
+
         parsed = parse_semester_exam_timetable(resp.text)
+        if parsed["status"] != "ready":
+            notice_post = _extract_sz2_notice_ok_postback(
+                resp.text,
+                page_url,
+                allowed_host=sessions.config.allowed_host(),
+                sz2_base=sessions.config.sz2_base,
+            )
+            if notice_post is not None:
+                post_url, post_payload = notice_post
+                post_headers = _sz2_nav_headers(
+                    sessions, referer_override=page_url, include_origin=True
+                )
+                try:
+                    post_resp = await sessions.post_sz2_readonly(
+                        post_url,
+                        data=post_payload,
+                        headers=post_headers,
+                        timeout_seconds=tt_timeout,
+                    )
+                except PortalSessionExpiredError:
+                    if not await _async_verify_sz2_session_alive(sessions):
+                        raise PortalSessionExpiredError(
+                            "Studzone2 session expired.", portal="sz2", confirmed=True
+                        )
+                    return make_result(
+                        "error",
+                        None,
+                        "Semester exam timetable could not be loaded after the notice page. Click Retry to try again.",
+                        error_type="page_redirect",
+                        http_status=401,
+                        page="/studzone2/FrmEpsTimetable.aspx",
+                    )
+
+                post_status = int(getattr(post_resp, "status_code", 200) or 200)
+                post_final_url = str(getattr(post_resp, "url", "") or post_url)
+                if _is_sz2_login_html(post_resp.text, post_final_url, sessions.config.sz2_base):
+                    if not await _async_verify_sz2_session_alive(sessions):
+                        raise PortalSessionExpiredError(
+                            "Studzone2 session expired.", portal="sz2", confirmed=True
+                        )
+                    return make_result(
+                        "error",
+                        None,
+                        "Semester exam timetable could not be loaded after the notice page. Click Retry to try again.",
+                        error_type="page_redirect",
+                        http_status=post_status,
+                        page="/studzone2/FrmEpsTimetable.aspx",
+                    )
+                if _is_sz2_menu_html(post_resp.text, post_final_url, sessions.config.sz2_base):
+                    _record_sz2_referer(sessions, post_final_url, sz2_base=sessions.config.sz2_base)
+                    return make_result(
+                        "not_published",
+                        [],
+                        "Yet to be Published",
+                        http_status=post_status,
+                    )
+                broken_post = detect_broken_html(post_resp.text)
+                if broken_post is not None:
+                    return make_result(
+                        "error", None, broken_post[1], error_type=broken_post[0], http_status=post_status
+                    )
+                _record_sz2_referer(sessions, post_final_url, sz2_base=sessions.config.sz2_base)
+                resp = post_resp
+                http_status = post_status
+                parsed = parse_semester_exam_timetable(post_resp.text)
+
         if parsed["status"] == "not_published" and _looks_like_changed_portal_html(
-            resp.text, portal="sz2", expected_markers=("dgresult", "lblexamname", "exam")
+            resp.text,
+            portal="sz2",
+            expected_markers=("dgresult", "lblexamname", "exam", "timetable", "notice", "instructions"),
         ):
             return make_result(
                 "error",
@@ -3861,12 +4806,51 @@ async def async_fetch_exam_timetable(sessions: AsyncPortalSessions) -> dict[str,
 
 
 async def async_fetch_seating(sessions: AsyncPortalSessions) -> dict[str, Any]:
+    target_url = sessions.url("sz2_seating")
+
+    async def _get_once() -> httpx.Response:
+        return await sessions.get_sz2(target_url, headers=_sz2_nav_headers(sessions))
+
+    async def _handle_possible_redirect(http_status: int) -> httpx.Response | dict[str, Any]:
+        if not await _async_verify_sz2_session_alive(sessions):
+            raise PortalSessionExpiredError(
+                "Studzone2 session expired.", portal="sz2", confirmed=True
+            )
+        retry_resp = await _get_once()
+        retry_status = int(getattr(retry_resp, "status_code", 200) or 200)
+        retry_url = str(getattr(retry_resp, "url", "") or target_url)
+        if _is_sz2_login_html(retry_resp.text, retry_url, sessions.config.sz2_base):
+            return make_result(
+                "error",
+                None,
+                "Exam hall seating could not be loaded from Studzone2 right now. Click Retry to try again.",
+                error_type="page_redirect",
+                http_status=retry_status or http_status,
+                page="/studzone2/EpsWfSeating.aspx",
+            )
+        return retry_resp
+
     try:
-        resp = await sessions.get_sz2(sessions.url("sz2_seating"))
+        await _async_ensure_sz2_menu_context(sessions)
+        try:
+            resp = await _get_once()
+        except PortalSessionExpiredError:
+            recovered = await _handle_possible_redirect(401)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+
         http_status = int(getattr(resp, "status_code", 200) or 200)
-        page_url = str(getattr(resp, "url", "") or sessions.url("sz2_seating"))
+        page_url = str(getattr(resp, "url", "") or target_url)
         if _is_sz2_login_html(resp.text, page_url, sessions.config.sz2_base):
-            raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            recovered = await _handle_possible_redirect(http_status)
+            if isinstance(recovered, dict):
+                return recovered
+            resp = recovered
+            http_status = int(getattr(resp, "status_code", 200) or 200)
+            page_url = str(getattr(resp, "url", "") or target_url)
+
+        _record_sz2_referer(sessions, page_url, sz2_base=sessions.config.sz2_base)
         broken = detect_broken_html(resp.text)
         if broken is not None:
             return make_result("error", None, broken[1], error_type=broken[0], http_status=http_status)
@@ -3909,11 +4893,14 @@ async def async_fetch_grades(
     try:
         cs_url = sessions.url("sz2_grades")
         if raw_cs_html is None:
-            r_cs = await sessions.get_sz2(sessions.url("sz2_grades"))
+            r_cs = await sessions.get_sz2(
+                sessions.url("sz2_grades"), headers=_sz2_nav_headers(sessions)
+            )
             last_http_status = int(getattr(r_cs, "status_code", 200) or 200)
             cs_url = str(getattr(r_cs, "url", "") or cs_url)
             if _is_sz2_login_html(r_cs.text, cs_url, sessions.config.sz2_base):
                 raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+            _record_sz2_referer(sessions, cs_url, sz2_base=sessions.config.sz2_base)
             raw_cs_html = r_cs.text
         broken_cs = detect_broken_html(raw_cs_html)
         if broken_cs is not None:
@@ -3937,12 +4924,15 @@ async def async_fetch_grades(
         cs_parsed = None
 
     try:
-        r_prov = await sessions.get_sz2(sessions.url("sz2_exam_result"))
+        r_prov = await sessions.get_sz2(
+            sessions.url("sz2_exam_result"), headers=_sz2_nav_headers(sessions)
+        )
         if not last_http_status:
             last_http_status = int(getattr(r_prov, "status_code", 200) or 200)
         prov_url = str(getattr(r_prov, "url", "") or sessions.url("sz2_exam_result"))
         if _is_sz2_login_html(r_prov.text, prov_url, sessions.config.sz2_base):
             raise PortalSessionExpiredError("Studzone2 session expired.", portal="sz2")
+        _record_sz2_referer(sessions, prov_url, sz2_base=sessions.config.sz2_base)
         broken_p = detect_broken_html(r_prov.text)
         if broken_p is not None:
             if not last_err_type:

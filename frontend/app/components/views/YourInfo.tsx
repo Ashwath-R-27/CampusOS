@@ -10,7 +10,7 @@ import {
   Phone,
   UserCheck,
 } from "lucide-react";
-import { getProfile } from "~/services";
+import { getProfile, resolveApiUrl } from "~/services";
 import SpotlightCard from "@/components/reactbits/SpotlightCard";
 import { ErrorState, LoadingState, NotPublishedState } from "@/components/ui/DataState";
 import { useAuth } from "@/context/AuthContext";
@@ -130,7 +130,7 @@ export default function YourInfoView() {
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
                     key={`${profile.rollNumber}-${dataVersion}`}
-                    src={`/api/student/photo?v=${dataVersion}`}
+                    src={resolveApiUrl(`/api/student/photo?v=${dataVersion}`)}
                     alt={`${profile.name} profile photo`}
                     onError={() => setFailedPhotoKey(photoKey)}
                     className="h-full w-full object-cover"

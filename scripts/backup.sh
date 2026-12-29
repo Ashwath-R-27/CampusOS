@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates a timestamped, AES-256-CBC (PBKDF2-HMAC-SHA256, 600k iterations) encrypted
-# backup of PostgreSQL + uploaded posters with inner & outer SHA-256 integrity manifests.
+# backup of Neon / PostgreSQL (including event posters & photos stored in PostgreSQL)
+# with inner & outer SHA-256 integrity manifests.
 set -euo pipefail
 umask 077
 

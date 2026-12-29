@@ -2,21 +2,24 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Building2,
   CalendarClock,
   CheckCircle2,
   Clock,
   Layers,
   MapPin,
+  RefreshCw,
   Ticket,
 } from "lucide-react";
 import { getCourseColor } from "~/config/academic";
 import { formatFriendlyDate, getIstDateParts, getNow } from "~/lib/date";
 import { enrichExamsWithStatus, joinExamsWithSeating } from "~/lib/exams";
-import { getExams, getSeating } from "~/services";
+import { ApiError, getExams, getSeating, retrySyncStep } from "~/services";
 import type { ExamCategory, ExamStatus, ExamWithSeating } from "~/types";
 import { CourseBadge } from "@/components/ui/CourseBadge";
 import { ErrorState, LoadingState, NotPublishedState } from "@/components/ui/DataState";
+import { ReauthModal } from "@/components/ui/ReauthModal";
 import { useAuth } from "@/context/AuthContext";
 import { useAsyncData } from "@/hooks/useAsyncData";
 
@@ -31,10 +34,16 @@ const STATUS_META: Record<
 };
 
 export default function ExamTimetableView() {
-  const { dataVersion } = useAuth();
+  const { session, dataVersion, bumpDataVersion } = useAuth();
   const examsReq = useAsyncData(() => getExams(), [dataVersion]);
   const seatingReq = useAsyncData(() => getSeating(), [dataVersion]);
   const [now, setNow] = useState<Date>(() => getNow());
+  const [retryingItem, setRetryingItem] = useState<"exam_timetable" | "seating" | null>(null);
+  const [retryFeedback, setRetryFeedback] = useState<string | null>(null);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [pendingRetryAfterReauth, setPendingRetryAfterReauth] = useState<
+    "exam_timetable" | "seating" | null
+  >(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(getNow()), 30_000);
@@ -59,6 +68,50 @@ export default function ExamTimetableView() {
 
   const displayedExams: ExamWithSeating[] = activeTab === "ca2" ? ca2Exams : semesterExams;
 
+  const isDemo = Boolean(session?.isDemo);
+  const semesterFailed = !isDemo && examsReq.payload?.semesterStatus === "error";
+  const semesterErrorMessage =
+    examsReq.payload?.semesterMessage ||
+    "Semester exam timetable could not be loaded from Studzone2.";
+  const seatingFailed =
+    !isDemo && (seatingReq.status === "error" || Boolean(seatingReq.payload?.refreshFailed));
+
+  const timingLegend = useMemo(() => {
+    const first = semesterExams[0];
+    if (!first) return null;
+    const fn = first.forenoonTiming;
+    const an = first.afternoonTiming;
+    if (!fn && !an) return null;
+    return { fn, an };
+  }, [semesterExams]);
+
+  const handleRetryDataset = async (stepKey: "exam_timetable" | "seating") => {
+    if (isDemo || retryingItem) return;
+    setRetryingItem(stepKey);
+    setRetryFeedback(null);
+    try {
+      const res = await retrySyncStep(stepKey);
+      if (res.state === "error" && res.message) {
+        setRetryFeedback(res.message);
+      }
+      bumpDataVersion();
+      examsReq.retry();
+      seatingReq.retry();
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === "reauth_required" || err.code === "password_changed")
+      ) {
+        setPendingRetryAfterReauth(stepKey);
+        setReauthOpen(true);
+      } else {
+        setRetryFeedback(err instanceof Error ? err.message : "Could not refresh right now.");
+      }
+    } finally {
+      setRetryingItem(null);
+    }
+  };
+
   return (
     <div className="max-w-[1440px] mx-auto space-y-6 text-[var(--ec-text)]">
       <header className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -70,6 +123,13 @@ export default function ExamTimetableView() {
             <CalendarClock className="h-8 w-8 text-[var(--ec-primary)] shrink-0" aria-hidden="true" />
             Exam Timetable
           </h1>
+          {activeTab === "semester" && timingLegend && (
+            <p className="ec-text-12 font-mono text-[var(--ec-muted)] mt-1">
+              {timingLegend.fn ? `Forenoon: ${timingLegend.fn}` : ""}
+              {timingLegend.fn && timingLegend.an ? " · " : ""}
+              {timingLegend.an ? `Afternoon: ${timingLegend.an}` : ""}
+            </p>
+          )}
         </div>
 
         <div
@@ -109,6 +169,30 @@ export default function ExamTimetableView() {
         </div>
       </header>
 
+      {activeTab === "semester" && semesterFailed && semesterExams.length > 0 && (
+        <div
+          role="status"
+          className="rounded-2xl border border-[var(--ec-border)] bg-[var(--ec-surface)] px-4 py-3 flex flex-wrap items-center justify-between gap-3 ec-text-14"
+        >
+          <div className="flex items-center gap-2 text-[var(--ec-muted)]">
+            <AlertTriangle className="h-4 w-4 text-[var(--ec-exemption)] shrink-0" aria-hidden="true" />
+            <span>{retryFeedback || semesterErrorMessage} Showing last saved schedule.</span>
+          </div>
+          <button
+            type="button"
+            disabled={retryingItem !== null}
+            onClick={() => void handleRetryDataset("exam_timetable")}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3 py-1.5 ec-text-12 font-semibold text-[var(--ec-text)] hover:border-[var(--ec-primary)] disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${retryingItem === "exam_timetable" ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
+            Retry
+          </button>
+        </div>
+      )}
+
       {examsReq.loading || seatingReq.loading ? (
         <LoadingState label="Loading exam timetable..." rows={5} />
       ) : examsReq.error ? (
@@ -120,6 +204,35 @@ export default function ExamTimetableView() {
             seatingReq.retry();
           }}
         />
+      ) : activeTab === "semester" && semesterFailed && displayedExams.length === 0 ? (
+        <div className="ec-card rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle
+              className="h-5 w-5 text-[var(--ec-exemption)] shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <h2 className="ec-text-16 font-bold text-[var(--ec-text)]">
+                Could not refresh Semester Exam Timetable
+              </h2>
+              <p className="ec-text-14 text-[var(--ec-muted)]">
+                {retryFeedback || semesterErrorMessage}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={retryingItem !== null}
+            onClick={() => void handleRetryDataset("exam_timetable")}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--ec-primary)] bg-[var(--ec-surface-elevated)] px-4 py-2 ec-text-14 font-semibold text-[var(--ec-primary)] hover:bg-[var(--ec-primary)]/10 disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${retryingItem === "exam_timetable" ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
+            Retry
+          </button>
+        </div>
       ) : displayedExams.length === 0 ? (
         <NotPublishedState
           title="Yet to be Published"
@@ -147,6 +260,11 @@ export default function ExamTimetableView() {
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <CourseBadge code={exam.courseCode} size="sm" />
+                        {exam.semester != null && activeTab === "semester" && (
+                          <span className="rounded-md border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-2 py-0.5 ec-text-12 font-mono text-[var(--ec-muted)]">
+                            Sem {exam.semester}
+                          </span>
+                        )}
                         <span className="rounded-md border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-2 py-0.5 ec-text-12 font-mono font-semibold text-[var(--ec-text)]">
                           {exam.slot}
                         </span>
@@ -194,6 +312,22 @@ export default function ExamTimetableView() {
                         Seat <strong className="font-mono">{seating.seatNumber}</strong>
                       </span>
                     </div>
+                  ) : activeTab === "semester" && seatingFailed ? (
+                    <div className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3.5 py-2 flex items-center gap-2.5 ec-text-12 lg:shrink-0">
+                      <span className="text-[var(--ec-exemption)]">Seating not refreshed</span>
+                      <button
+                        type="button"
+                        disabled={retryingItem !== null}
+                        onClick={() => void handleRetryDataset("seating")}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--ec-border)] bg-[var(--ec-surface)] px-2 py-1 font-semibold text-[var(--ec-text)] hover:border-[var(--ec-primary)] disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${retryingItem === "seating" ? "animate-spin" : ""}`}
+                          aria-hidden="true"
+                        />
+                        Retry
+                      </button>
+                    </div>
                   ) : activeTab === "semester" ? (
                     <div className="rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3.5 py-2 ec-text-12 font-mono text-[var(--ec-muted)] lg:shrink-0">
                       Seating: Yet to be Published
@@ -214,6 +348,23 @@ export default function ExamTimetableView() {
           })}
         </div>
       )}
+
+      <ReauthModal
+        open={reauthOpen}
+        rollNumber={session?.rollNumber ?? ""}
+        onClose={() => {
+          setReauthOpen(false);
+          setPendingRetryAfterReauth(null);
+        }}
+        onSuccess={() => {
+          const toRetry = pendingRetryAfterReauth;
+          setReauthOpen(false);
+          setPendingRetryAfterReauth(null);
+          if (toRetry) {
+            void handleRetryDataset(toRetry);
+          }
+        }}
+      />
     </div>
   );
 }

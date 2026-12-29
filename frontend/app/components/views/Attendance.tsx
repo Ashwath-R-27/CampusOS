@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CalendarCheck,
   CheckCircle2,
+  Clock3,
   Lock,
   RotateCcw,
   ShieldAlert,
@@ -16,6 +17,7 @@ import {
 } from "~/lib/attendance";
 import { computeBunkCalculator, formatBunkAllowanceLabel } from "~/lib/bunk";
 import { formatPortalDateDDMMYYYY } from "~/lib/date";
+import { formatAttendanceUpToLabel } from "~/lib/sync-status";
 import {
   getAcademicSchedule,
   getAttendance,
@@ -125,7 +127,7 @@ export default function AttendanceView() {
             <span>
               Study · Per-Subject Target ≥ {minTarget}%
               {hasAttendanceSnapshot && attendanceReq.data?.lastSyncedDate
-                ? ` · Up to ${formatPortalDateDDMMYYYY(attendanceReq.data.lastSyncedDate)}`
+                ? ` · ${formatAttendanceUpToLabel(attendanceReq.data.lastSyncedDate)}`
                 : ""}
             </span>
             {hasAttendanceSnapshot && bunkCalc && (
@@ -136,17 +138,6 @@ export default function AttendanceView() {
                     ? `${formatPortalDateDDMMYYYY(bunkCalc.lastWorkingDay)} (${bunkCalc.lastWorkingDaySource === "portal" ? "Portal" : "Admin"})`
                     : "Yet to be Published"}
                 </strong>
-              </span>
-            )}
-            {hasAttendanceSnapshot && attendanceReq.data?.portalUpdating && (
-              <span
-                className="normal-case tracking-normal rounded-full border px-2 py-0.5 text-[11px] font-semibold text-[var(--ec-exemption)]"
-                style={{
-                  borderColor: "color-mix(in srgb, var(--ec-exemption) 45%, transparent)",
-                  backgroundColor: "color-mix(in srgb, var(--ec-exemption) 12%, transparent)",
-                }}
-              >
-                Portal updating
               </span>
             )}
           </div>
@@ -212,6 +203,32 @@ export default function AttendanceView() {
         />
       ) : (
         <>
+          {attendanceReq.data?.portalUpdating && (
+            <div
+              role="status"
+              data-testid="attendance-stale-notice"
+              className="rounded-2xl border px-4 py-3 flex items-start gap-2.5 ec-text-14"
+              style={{
+                borderColor: "color-mix(in srgb, var(--ec-exemption) 45%, transparent)",
+                backgroundColor: "color-mix(in srgb, var(--ec-exemption) 12%, transparent)",
+              }}
+            >
+              <Clock3
+                className="h-5 w-5 text-[var(--ec-exemption)] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="space-y-0.5">
+                <p className="font-semibold text-[var(--ec-text)]">
+                  {formatAttendanceUpToLabel(attendanceReq.data.lastSyncedDate)}
+                </p>
+                <p className="ec-text-12 text-[var(--ec-muted)]">
+                  Showing your saved attendance data because the latest sync could not refresh
+                  attendance from the portal.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Per-Subject Standing Overview (no total/overall percentage) + Shortage Monitor */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-6 ec-card rounded-3xl p-5 sm:p-6 flex flex-col justify-between gap-4">

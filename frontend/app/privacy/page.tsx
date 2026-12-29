@@ -74,15 +74,21 @@ export default function PrivacyPolicyPage() {
               </li>
               <li>
                 <strong className="text-[var(--ec-text)]">Optional Re-Sync Storage:</strong> Only
-                if you explicitly check the optional encrypted re-sync box during login, your
-                password is encrypted on the server using Fernet (AES + HMAC) with an
-                environment-only key. It is never stored in browser localStorage, never written to
-                logs, and permanently wiped when you log out or delete your account.
+                if you explicitly check the optional encrypted re-sync box during login or re-auth,
+                your password is encrypted on the server using Fernet (AES + HMAC) with an
+                environment-only key so CampusOS can refresh stale data in the background and
+                re-sync without asking. It is never stored in browser localStorage, never written to
+                logs, automatically wiped if your college portal password changes (without retrying),
+                and permanently deleted when you click Logout, Log out of all devices, or Delete My
+                Account.
               </li>
               <li>
-                <strong className="text-[var(--ec-text)]">Cookies:</strong> We use a single
-                strictly necessary <span className="font-mono">HttpOnly</span> session cookie and a
-                same-site CSRF protection cookie. We do not use advertising or third-party tracking
+                <strong className="text-[var(--ec-text)]">Persistent Rolling Cookies:</strong> We
+                use a strictly necessary rolling <span className="font-mono">HttpOnly</span>,{" "}
+                <span className="font-mono">Secure</span> session cookie backed by PostgreSQL
+                (up to the browser maximum of 400 days) so deployments and restarts do not sign you
+                out, plus a same-site CSRF protection cookie. An expired college portal session
+                never logs you out of CampusOS. We do not use advertising or third-party tracking
                 cookies.
               </li>
             </ul>
@@ -119,10 +125,12 @@ export default function PrivacyPolicyPage() {
             <p className="ec-text-14 text-[var(--ec-muted)] leading-relaxed">
               From <strong className="text-[var(--ec-text)]">Settings → Your Data &amp; Privacy</strong>,
               you can download a complete JSON export of everything CampusOS stores for your roll
-              number, or permanently delete your account and all associated snapshots, history,
-              simulations, sessions, encrypted portal cookies, and encrypted credentials in one
-              click. Deleting
-              your CampusOS account never affects your official PSG Tech college records.
+              number, <strong className="text-[var(--ec-text)]">Log out of all devices</strong> to
+              revoke every active session and delete all stored encrypted passwords, or permanently{" "}
+              <strong className="text-[var(--ec-text)]">Delete My Account</strong> and all
+              associated snapshots, history, simulations, sessions, encrypted portal cookies, and
+              encrypted credentials in one click. Deleting your CampusOS account never affects your
+              official PSG Tech college records.
             </p>
           </section>
         </div>

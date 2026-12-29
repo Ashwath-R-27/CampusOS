@@ -21,7 +21,8 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { calculateProjectedAttendance } from "~/lib/attendance";
-import { getAttendance, getCourses, getProfile } from "~/services";
+import { formatCooldownCountdown } from "~/lib/sync-status";
+import { getAttendance, getCourses, getProfile, resolveApiUrl } from "~/services";
 import type { TabType } from "~/types";
 import { AnimatedTooltip } from "@/components/ui/PopupPrimitives";
 import GradientText from "@/components/reactbits/GradientText";
@@ -36,6 +37,8 @@ interface SidebarProps {
   activeTab: TabType;
   setActiveTab: (tab: TabType) => void;
   onTriggerSync: () => void;
+  manualCooldownSeconds?: number;
+  backgroundSyncing?: boolean;
 }
 
 interface FloatingTooltip {
@@ -54,7 +57,13 @@ function formatSyncedShort(iso: string | null | undefined): string {
   }
 }
 
-export default function SideBar({ activeTab, setActiveTab, onTriggerSync }: SidebarProps) {
+export default function SideBar({
+  activeTab,
+  setActiveTab,
+  onTriggerSync,
+  manualCooldownSeconds = 0,
+  backgroundSyncing = false,
+}: SidebarProps) {
   const router = useRouter();
   const { session, dataVersion, logout } = useAuth();
   const { prefs, tokens, effectiveAnimation, updatePrefs } = usePreferences();
@@ -163,7 +172,7 @@ export default function SideBar({ activeTab, setActiveTab, onTriggerSync }: Side
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
                   key={`${displayRoll}-${dataVersion}`}
-                  src={`/api/student/photo?v=${dataVersion}`}
+                  src={resolveApiUrl(`/api/student/photo?v=${dataVersion}`)}
                   alt={displayName}
                   onError={() => setFailedPhotoKey(photoKey)}
                   className="h-full w-full object-cover"
@@ -210,22 +219,50 @@ export default function SideBar({ activeTab, setActiveTab, onTriggerSync }: Side
           </div>
 
           <div className={`flex items-center shrink-0 ${collapsed ? "flex-col gap-1.5" : "gap-1"}`}>
-            {!isDemo && (
-              <button
-                type="button"
-                onClick={onTriggerSync}
-                onMouseEnter={(e) => showTooltip("Sync portal data", e.currentTarget)}
-                onMouseLeave={hideTooltip}
-                aria-label="Sync portal data"
-                title={`Sync portal data · Last synced: ${formatSyncedShort(session?.lastSyncedAt)}`}
-                className="group p-2 rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] flex items-center justify-center cursor-pointer text-[var(--ec-text)] hover:border-[var(--ec-primary)] hover:text-[var(--ec-primary)] transition"
-              >
-                <RefreshCcw
-                  className="h-4 w-4 transition-transform duration-500 group-hover:rotate-180"
-                  aria-hidden="true"
-                />
-              </button>
-            )}
+            {!isDemo && (() => {
+              const syncOnCooldown = manualCooldownSeconds > 0 && !backgroundSyncing;
+              const countdownText = formatCooldownCountdown(manualCooldownSeconds);
+              const syncTooltip = backgroundSyncing
+                ? "Background sync running — click to view"
+                : syncOnCooldown
+                  ? `Manual sync available in ${countdownText}`
+                  : `Sync portal data · Last synced: ${formatSyncedShort(session?.lastSyncedAt)}`;
+              return (
+                <button
+                  type="button"
+                  disabled={syncOnCooldown}
+                  onClick={onTriggerSync}
+                  onMouseEnter={(e) => showTooltip(syncTooltip, e.currentTarget)}
+                  onMouseLeave={hideTooltip}
+                  aria-label={syncTooltip}
+                  title={syncTooltip}
+                  data-testid="sidebar-sync-button"
+                  className={`group rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] flex items-center justify-center gap-1 transition ${
+                    collapsed ? "p-2" : syncOnCooldown ? "px-2 py-1.5" : "p-2"
+                  } ${
+                    syncOnCooldown
+                      ? "opacity-55 cursor-not-allowed text-[var(--ec-muted)]"
+                      : "cursor-pointer text-[var(--ec-text)] hover:border-[var(--ec-primary)] hover:text-[var(--ec-primary)]"
+                  }`}
+                >
+                  <RefreshCcw
+                    className={`h-4 w-4 shrink-0 ${
+                      backgroundSyncing
+                        ? "animate-spin text-[var(--ec-primary)]"
+                        : syncOnCooldown
+                          ? ""
+                          : "transition-transform duration-500 group-hover:rotate-180"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  {!collapsed && syncOnCooldown && (
+                    <span className="font-mono text-[11px] font-semibold tabular-nums">
+                      {countdownText}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
             <button
               type="button"

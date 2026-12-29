@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Verifies checksums, decrypts an encrypted CampusOS backup, and restores PostgreSQL + posters.
+# Verifies checksums, decrypts an encrypted CampusOS backup, and restores Neon / PostgreSQL.
 # Usage:
-#   restore.sh <backup_file.tar.gz.enc> [--target-db-url <postgresql://...>] [--posters-dir <dir>] [--yes]
+#   restore.sh <backup_file.tar.gz.enc> [--target-db-url <postgresql://...>] [--yes]
 set -euo pipefail
 umask 077
 

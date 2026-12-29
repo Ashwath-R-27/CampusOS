@@ -85,7 +85,11 @@ export default function Course() {
           : curr
       );
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401 && err.code === "reauth_required") {
+      if (
+        err instanceof ApiError &&
+        err.status === 401 &&
+        (err.code === "reauth_required" || err.code === "password_changed")
+      ) {
         setReauthCourseCode(courseCode);
       } else {
         setCoursePlanOverride(courseCode, "check_failed");

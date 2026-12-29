@@ -42,7 +42,7 @@ def constant_time_equals(a: str, b: str) -> bool:
 
 
 class CredentialCipher:
-    """Encrypts/decrypts server-side portal passwords & Redis portal cookies via Fernet/MultiFernet."""
+    """Encrypts/decrypts server-side portal passwords & PostgreSQL portal cookies via Fernet/MultiFernet."""
 
     def __init__(self, key: str) -> None:
         raw_keys = [k.strip() for k in (key or "").split(",") if k.strip()]
@@ -153,7 +153,7 @@ def extract_client_ip(request: Request, trusted_networks: list[IPNetwork]) -> st
     Extracts the real client IP safely:
     - If the direct TCP peer (`request.client.host`) is NOT in `trusted_networks`,
       ignores all X-Forwarded-For / X-Real-IP headers (prevents IP spoofing).
-    - If the peer IS a trusted proxy, prefers X-Real-IP set by Caddy or walks
+    - If the peer IS a trusted proxy, prefers X-Real-IP set by the reverse proxy or walks
       X-Forwarded-For from right to left skipping trusted proxy hops.
     """
     peer_raw = request.client.host if request.client and request.client.host else ""
@@ -161,7 +161,7 @@ def extract_client_ip(request: Request, trusted_networks: list[IPNetwork]) -> st
     if not _is_trusted_ip(peer_ip, trusted_networks):
         return str(peer_ip) if peer_ip else (peer_raw or "unknown")
 
-    # Prefer Caddy's overwritten X-Real-IP if present and valid
+    # Prefer the reverse proxy's X-Real-IP if present and valid
     real_ip = _parse_ip(request.headers.get("x-real-ip"))
     if real_ip is not None and not _is_trusted_ip(real_ip, trusted_networks):
         return str(real_ip)

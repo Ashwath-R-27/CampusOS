@@ -1,349 +1,200 @@
-# CampusOS Production Deployment Guide (Ubuntu 22.04 / 24.04 Server)
+# CampusOS Production Deployment Guide (Vercel + Render + Neon)
 
-CampusOS runs directly on a single **Ubuntu 22.04 / 24.04 LTS** server with no Redis, no separate login queue worker, and no PaaS lock-in (no Render or Vercel required):
+CampusOS deploys cleanly with **zero Docker, zero Caddy, zero Redis, and zero Supabase**:
 
-- **Caddy** — Automatic Let's Encrypt HTTPS, strict security headers, IP header sanitization, reverse proxy (`/api/*` → `127.0.0.1:8000` with unbuffered SSE; `/*` → `127.0.0.1:3000`). **Only** public ports open are `80` and `443` (plus SSH `22`).
-- **FastAPI + Uvicorn** (`campusos-backend.service`) — Async student login & sync API bound to `127.0.0.1:8000` under a non-root `campusos` user.
-- **Next.js** (`campusos-frontend.service`) — Production web app bound to `127.0.0.1:3000` under the `campusos` user.
-- **PostgreSQL 16** — Local PostgreSQL database bound to `127.0.0.1:5432` (stores synced datasets, encrypted portal cookie jars, failed-login rate limits, and sync locks).
-- **Encrypted Daily Backups** (`campusos-backup.timer`) — Runs `scripts/backup.sh` daily at **03:00 IST** (`21:30 UTC`), writing AES-256 encrypted archives to `/var/backups/campusos` with 14-day retention.
-
-Ready-to-use service units and Caddy config live in [`deploy/ubuntu/`](deploy/ubuntu/).
+- **Frontend — Vercel (Next.js App Router)** (`frontend/`): Serves the web UI and proxies `/api/*` (including SSE sync progress and `HttpOnly` cookies) to Render — or connects directly over same-site custom subdomains.
+- **Backend — Render (Single Always-On FastAPI Web Service)** (`backend/`, configured by [`render.yaml`](render.yaml)): One always-on `starter` instance (`--workers 1`) handling async PSG Tech portal logins, SSE sync streams, cooldown enforcement, and rolling session cookies. **Nothing durable is stored in Render memory or on Render's ephemeral disk.**
+- **Database — Neon (Serverless PostgreSQL)**: Authoritative persistent store for all student datasets, rolling sessions (`400`-day browser max), encrypted portal cookies, encrypted consented passwords (`MultiFernet`), sync cooldown timestamps, `sync_runs`, sync locks, failed-login rate limits, student photos, and EXIF-stripped event posters.
 
 ---
 
-## 1. Server Sizing & Location
+## 1. Set Up PostgreSQL on Neon
 
-- **OS:** Ubuntu 22.04 LTS or Ubuntu 24.04 LTS (x86_64 or arm64).
-- **Recommended spec:** **2 vCPU / 4 GB RAM / 25 GB+ SSD** (minimum 1 vCPU / 2 GB RAM for small cohorts).
-- **Recommended region:** **India** (e.g., Mumbai, Bengaluru, or Chennai) for lowest latency to `ecampus.psgtech.ac.in` and Indian static IP reachability.
-- **Domain:** Point an `A` (and optional `AAAA`) DNS record for your domain (e.g., `campusos.example.com`) to the server's public IP before starting Caddy.
-
----
-
-## 2. Base Ubuntu Setup & Packages
-
-SSH into your Ubuntu server as a sudo user:
-
-```bash
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y \
-  ca-certificates curl git ufw openssl \
-  python3 python3-venv python3-pip \
-  postgresql postgresql-contrib
-```
-
-### Install Node.js 22 & pnpm
-
-```bash
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt install -y nodejs
-sudo corepack enable
-sudo corepack prepare pnpm@latest --activate
-```
-
-### Install Caddy (Automatic HTTPS)
-
-```bash
-sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
-sudo apt update && sudo apt install -y caddy
-```
-
-### Configure Firewall (UFW)
-
-Allow **only** SSH (`22`), HTTP (`80`), and HTTPS (`443`). Never expose `5432`, `8000`, or `3000`.
-
-```bash
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-sudo ufw allow OpenSSH
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-sudo ufw enable
-sudo ufw status
-```
+1. Sign in to [Neon](https://console.neon.tech) and create a project (choose the region closest to your Render service — e.g. **Singapore / Asia Pacific**).
+2. Create a database (default `neondb` or `campusos`).
+3. In **Connection Details**, copy **two** connection strings (both with `?sslmode=require`):
+   - **Pooled connection string** (`-pooler` in hostname) → used as **`DATABASE_URL`** on Render for normal app traffic.
+   - **Direct connection string** (no `-pooler`) → used as **`DIRECT_DATABASE_URL`** on Render so `alembic upgrade head` runs reliably outside PgBouncer transaction pooling.
+4. Keep Neon's built-in **Point-in-Time Recovery (PITR) / history retention** enabled. You can also take offline encrypted dumps at any time using `scripts/backup.sh` with `DIRECT_DATABASE_URL`.
 
 ---
 
-## 3. Create Dedicated User & PostgreSQL Database
+## 2. Generate Fresh Production Secrets
+
+Run locally (never reuse dev keys and never commit secrets to git):
 
 ```bash
-sudo useradd --system --create-home --home-dir /opt/campusos --shell /bin/bash campusos
-```
-
-Create the local PostgreSQL role and database (generate a strong password with `openssl rand -hex 24`):
-
-```bash
-DB_PASS="$(openssl rand -hex 24)"
-echo "Save this DB password for backend/.env: ${DB_PASS}"
-
-sudo -u postgres psql <<EOF
-CREATE USER campusos WITH PASSWORD '${DB_PASS}';
-CREATE DATABASE campusos OWNER campusos;
-EOF
-```
-
-Verify PostgreSQL listens only on localhost (`listen_addresses = 'localhost'` in `/etc/postgresql/*/main/postgresql.conf`, which is Ubuntu's default).
-
----
-
-## 4. Clone & Configure CampusOS
-
-```bash
-sudo -u campusos git clone <YOUR_REPO_URL> /opt/campusos/app
-# Or place the repo directly at /opt/campusos so backend is /opt/campusos/backend
-```
-
-The systemd units in `deploy/ubuntu/` assume the repository root is `/opt/campusos` (so `/opt/campusos/backend`, `/opt/campusos/frontend`, `/opt/campusos/scripts`). Adjust paths in the unit files if you clone elsewhere.
-
-### Backend virtualenv, `.env`, and migrations
-
-```bash
-sudo -u campusos bash -c '
-  cd /opt/campusos/backend
-  python3 -m venv .venv
-  .venv/bin/pip install --upgrade pip
-  .venv/bin/pip install -e .
-  cp .env.example .env
-  chmod 600 .env
-'
-```
-
-Generate fresh production secrets:
-
-```bash
-# 1. Fernet ENCRYPTION_KEY
-/opt/campusos/backend/.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+# 1. Fernet ENCRYPTION_KEY (encrypts consented passwords & portal cookies in Neon)
+python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
 
 # 2. CSRF_SECRET (>= 32 chars)
 openssl rand -hex 32
 ```
 
-Edit `/opt/campusos/backend/.env` and set production values:
+---
 
-```env
-APP_ENV=production
-LOG_LEVEL=INFO
-LOG_JSON=true
-DATABASE_URL=postgresql://campusos:<DB_PASS>@127.0.0.1:5432/campusos
-FRONTEND_ORIGIN=https://campusos.example.com
-TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
-ENCRYPTION_KEY=<GENERATED_FERNET_KEY>
-CSRF_SECRET=<GENERATED_HEX_SECRET>
-COOKIE_SECURE=true
-COOKIE_SAMESITE=lax
-PORTAL_VERIFY_TLS=true
-DEMO_MODE=NO
-```
+## 3. Deploy the Backend API on Render (Single Always-On Instance)
 
-> **Demo Mode (`DEMO_MODE`):** Defaults to `NO`. Leave `DEMO_MODE=NO` in production so the login page hides the **Try Demo** button and `/api/demo/*` returns HTTP `404`. Set `DEMO_MODE=YES` only on preview/staging instances where you want visitors to click **Try Demo** with invented sample student data (Demo Mode never calls `ecampus.psgtech.ac.in`, never reads or writes PostgreSQL records, labels the UI **Demo**, and blocks all `/admin` access with HTTP `403`).
+1. Push this repository (including [`render.yaml`](render.yaml)) to GitHub.
+2. In the [Render Dashboard](https://dashboard.render.com), click **New + → Blueprint** and connect the repository.
+3. Render detects [`render.yaml`](render.yaml) and creates the single always-on **`campusos-api`** web service:
+   - **Plan:** `starter` (always-on — never spins down)
+   - **Instances:** `1` (`--workers 1` so live SSE reconnect streams attach cleanly to the same process while Neon holds all durable state)
+   - **Root Directory:** `backend`
+   - **Build Command:** `pip install --upgrade pip && pip install .`
+   - **Pre-Deploy Command:** `alembic upgrade head` (automatically migrates Neon before each release goes live)
+   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1`
+   - **Health Check Path:** `/api/health/live` (keeps continuous probes lightweight so Neon compute can auto-suspend when idle; `/api/health/ready` runs a live `SELECT 1` DB check for post-deploy verification)
+4. Fill in the prompted `sync: false` environment variables in Render:
 
-Run Alembic database migrations:
+| Variable | Value |
+| --- | --- |
+| `DATABASE_URL` | Neon **pooled** URI (`postgresql://...@ep-xxx-pooler.../neondb?sslmode=require`) |
+| `DIRECT_DATABASE_URL` | Neon **direct** URI (`postgresql://...@ep-xxx.../neondb?sslmode=require`) |
+| `FRONTEND_ORIGIN` | Your Vercel frontend origin (e.g. `https://your-app.vercel.app` or `https://app.yourdomain.com`, no trailing slash) |
+| `ENCRYPTION_KEY` | Generated Fernet key from Step 2 |
+| `CSRF_SECRET` | Generated 64-char hex secret from Step 2 |
+| `SENTRY_DSN` | *(Optional)* Sentry DSN — PII is scrubbed automatically |
+| `GEMINI_API_KEY` | *(Optional)* Gemini key for department-only sync wait-zone quizzes |
+
+5. Review the pre-populated defaults in `render.yaml` and adjust if needed:
+   - `MANUAL_SYNC_COOLDOWN_SECONDS=600` (10-minute cooldown after a successful manual sync)
+   - `FAILED_RETRY_COOLDOWN_SECONDS=60` (1-minute cooldown before retrying failed datasets)
+   - `AUTO_SYNC_STALE_HOURS=6` (background auto-sync threshold when returning to the site or leaving a tab open)
+   - `SESSION_TTL_DAYS=400` (browser maximum cookie lifetime, rolled forward automatically)
+   - `DEMO_MODE=NO` (leave `NO` in production; set `YES` only on preview/demo deployments)
+6. Wait for the first deploy to finish and copy your Render URL (e.g. `https://campusos-api.onrender.com`).
+7. Verify backend health and Neon connectivity:
 
 ```bash
-sudo -u campusos bash -c '
-  cd /opt/campusos/backend
-  .venv/bin/alembic upgrade head
-'
+curl -fsS https://campusos-api.onrender.com/api/health/live
+curl -fsS https://campusos-api.onrender.com/api/health/ready
 ```
 
-### Verify Portal Reachability & TLS from the Ubuntu Server (Read-Only GET)
+Both endpoints must return HTTP `200` with `"status": "ok"` (and `"database": "ok"` on `/api/health/ready`).
 
-Before launching, test a single read-only `GET` (no credentials, no login POST) from the Ubuntu server using the backend's exact TLS context:
+### Verify PSG Tech Portal TLS Reachability from Render (Read-Only GET)
+
+Open **Render Dashboard → `campusos-api` → Shell** and run a single read-only GET (no credentials):
 
 ```bash
-sudo -u campusos bash -c '
-  cd /opt/campusos/backend
-  .venv/bin/python -c "
+python -c '
 import asyncio, time
 from app.portal.client import PortalConfig, STUDZONE1_BASE, STUDZONE2_BASE, _new_async_http_client
 
 async def check():
     cfg = PortalConfig()
-    for name, url in ((\"studzone1\", STUDZONE1_BASE), (\"studzone2\", STUDZONE2_BASE)):
+    for name, url in (("studzone1", STUDZONE1_BASE), ("studzone2", STUDZONE2_BASE)):
         c = _new_async_http_client(cfg)
         t0 = time.monotonic()
         try:
             r = await c.get(url)
-            print(name, \"HTTP\", r.status_code, f\"{(time.monotonic()-t0)*1000:.0f}ms\", str(r.url))
+            print(name, "HTTP", r.status_code, f"{(time.monotonic()-t0)*1000:.0f}ms", str(r.url))
         finally:
             await c.aclose()
 
 asyncio.run(check())
-"
 '
 ```
 
-Both `studzone1` and `studzone2` should print `HTTP 200` (our backend bundles the official cross-signed Sectigo R46 intermediate certificate alongside `certifi`, so TLS verification succeeds strictly with `verify=True` on any Ubuntu release).
-
-> **Note:** If your VPS provider's IP range is ever blocked or timed out by `ecampus.psgtech.ac.in` while your college/home browser works, do **not** bypass it with proxies — pick an Indian VPS region with a dedicated static IP and ask PSG Tech IT / E-Campus administrators to allowlist that IP.
-
-### Build Next.js Frontend
-
-```bash
-sudo -u campusos bash -c '
-  cd /opt/campusos/frontend
-  pnpm install --frozen-lockfile
-  pnpm build
-'
-```
+Both `studzone1` and `studzone2` should print `HTTP 200` with strict TLS verification (`PORTAL_VERIFY_TLS=true`, using the bundled Sectigo R46 intermediate CA).
 
 ---
 
-## 5. Install systemd Services & Caddy
+## 4. Deploy the Frontend on Vercel
 
-```bash
-# Install systemd units
-sudo cp /opt/campusos/deploy/ubuntu/campusos-backend.service /etc/systemd/system/
-sudo cp /opt/campusos/deploy/ubuntu/campusos-frontend.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now campusos-backend campusos-frontend
+1. In the [Vercel Dashboard](https://vercel.com/new), import the GitHub repository.
+2. Set **Root Directory** to `frontend` (Framework Preset: **Next.js**, Install Command: `pnpm install --frozen-lockfile`, Build Command: `pnpm build`).
+3. Choose **either Option A (default `/api` proxy) or Option B (same-site custom subdomains)** so `HttpOnly`, `Secure`, `SameSite=Lax` cookies and SSE sync progress work in every browser (including Safari/iOS):
 
-# Install Caddyfile (edit your domain first!)
-sudo cp /opt/campusos/deploy/ubuntu/Caddyfile /etc/caddy/Caddyfile
-sudo nano /etc/caddy/Caddyfile
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl enable --now caddy
-sudo systemctl reload caddy
-```
+### Option A: Vercel `/api/*` Proxy (Default — No Custom Domain Required)
 
-Verify everything is healthy over HTTPS:
+Works immediately with `*.vercel.app` + `*.onrender.com`. The Next.js App Router proxy at [`frontend/app/api/[...path]/route.ts`](frontend/app/api/%5B...path%5D/route.ts) streams SSE (`maxDuration = 300`, `x-accel-buffering: no`) and forwards all `Set-Cookie` headers on the same origin.
 
-```bash
-sudo systemctl status campusos-backend campusos-frontend caddy --no-pager
-curl -fsS https://campusos.example.com/api/health/live
-curl -fsS https://campusos.example.com/api/health/ready
-```
+- **Vercel Environment Variables:**
+  - `BACKEND_URL` = `https://campusos-api.onrender.com` (no trailing slash)
+  - `NEXT_PUBLIC_API_BASE_URL` = *(leave blank / unset)*
+  - `NEXT_PUBLIC_SHOW_SYNC_STATUS` = `NO` *(or `YES` to show detailed sync banners)*
+- **Render Environment Variables:**
+  - `FRONTEND_ORIGIN` = `https://<your-vercel-domain>.vercel.app` (or your custom domain)
+  - `COOKIE_DOMAIN` = *(leave blank)*
+  - `COOKIE_SECURE` = `true`
+  - `COOKIE_SAMESITE` = `lax`
 
-Both health endpoints should return HTTP `200` with `"status": "ok"`.
+### Option B: Same-Site Custom Subdomains (Best for Direct SSE & Direct Client IP)
 
----
+Use `https://app.yourdomain.com` on Vercel and `https://api.yourdomain.com` on Render so browsers talk directly to Render (zero Vercel proxy overhead/timeout on SSE sync streams, and Render sees each student's exact IP address for rate limiting) while keeping first-party `SameSite=Lax` cookies.
 
-## 6. Create the First Super Admin
+- **DNS:**
+  - Attach `app.yourdomain.com` to your Vercel project.
+  - Attach `api.yourdomain.com` to your Render `campusos-api` service.
+- **Vercel Environment Variables:**
+  - `BACKEND_URL` = `https://api.yourdomain.com`
+  - `NEXT_PUBLIC_API_BASE_URL` = `https://api.yourdomain.com`
+  - `NEXT_PUBLIC_SHOW_SYNC_STATUS` = `NO` *(or `YES`)*
+- **Render Environment Variables:**
+  - `FRONTEND_ORIGIN` = `https://app.yourdomain.com`
+  - `COOKIE_DOMAIN` = `.yourdomain.com`
+  - `COOKIE_SECURE` = `true`
+  - `COOKIE_SAMESITE` = `lax`
 
-CampusOS ships with **no default admin account or password**. Run the one-time interactive bootstrap CLI:
-
-```bash
-sudo -u campusos -H bash -c '
-  cd /opt/campusos/backend
-  .venv/bin/python -m app.cli create-super-admin
-'
-```
-
-Sign in at `https://campusos.example.com/admin`.
+4. Deploy on Vercel, then re-verify `FRONTEND_ORIGIN` on Render matches the exact `https://` URL of your deployed Vercel app (no trailing slash). If you updated `FRONTEND_ORIGIN` on Render, wait for Render to finish redeploying.
 
 ---
 
-## 7. Encrypted Daily Backups & Tested Restore
+## 5. Create the First Super Admin
 
-Configure the daily encrypted backup timer:
-
-```bash
-sudo mkdir -p /etc/campusos /var/backups/campusos
-sudo chown campusos:campusos /var/backups/campusos
-sudo chmod 700 /var/backups/campusos
-
-sudo cp /opt/campusos/deploy/ubuntu/backup.env.example /etc/campusos/backup.env
-sudo chown campusos:campusos /etc/campusos/backup.env
-sudo chmod 600 /etc/campusos/backup.env
-# Generate a 64-char hex BACKUP_ENCRYPTION_KEY (`openssl rand -hex 32`), save an offline copy, and edit /etc/campusos/backup.env
-sudo nano /etc/campusos/backup.env
-
-sudo cp /opt/campusos/deploy/ubuntu/campusos-backup.service /etc/systemd/system/
-sudo cp /opt/campusos/deploy/ubuntu/campusos-backup.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now campusos-backup.timer
-```
-
-Run a manual backup and non-destructive restore verification right away:
+CampusOS ships with **no default admin account or password**. In **Render Dashboard → `campusos-api` → Shell**, run the one-time interactive bootstrap CLI:
 
 ```bash
-sudo systemctl start campusos-backup.service
-sudo ls -lh /var/backups/campusos/
-
-# Verify latest backup against a temporary scratch DB (drops scratch DB on exit)
-sudo -u campusos bash -c '
-  set -a && source /etc/campusos/backup.env && set +a
-  /opt/campusos/scripts/verify_backup.sh
-'
+python -m app.cli create-super-admin
 ```
 
-To restore production from an encrypted archive:
-
-```bash
-sudo systemctl stop campusos-backend
-sudo -u campusos bash -c '
-  set -a && source /etc/campusos/backup.env && set +a
-  /opt/campusos/scripts/restore.sh /var/backups/campusos/campusos-backup-<TIMESTAMP>.tar.gz.enc \
-    --posters-dir /opt/campusos/backend/data/posters
-'
-sudo systemctl start campusos-backend
-curl -fsS https://campusos.example.com/api/health/ready
-```
+Then sign in at `https://<your-frontend-domain>/admin`.
 
 ---
 
-## 8. Updating & Rolling Back
+## 6. Post-Deploy Verification Checklist
 
-### Update procedure
-
-```bash
-# 1. Record last known good commit & take an encrypted backup
-sudo -u campusos git -C /opt/campusos rev-parse HEAD > /tmp/campusos.last_good_commit
-sudo systemctl start campusos-backup.service
-
-# 2. Pull latest code
-sudo -u campusos git -C /opt/campusos fetch origin
-sudo -u campusos git -C /opt/campusos pull --ff-only
-
-# 3. Update backend deps & run migrations
-sudo -u campusos bash -c '
-  cd /opt/campusos/backend
-  .venv/bin/pip install -e .
-  .venv/bin/alembic upgrade head
-'
-
-# 4. Rebuild frontend
-sudo -u campusos bash -c '
-  cd /opt/campusos/frontend
-  pnpm install --frozen-lockfile
-  pnpm build
-'
-
-# 5. Restart services & verify
-sudo systemctl restart campusos-backend campusos-frontend
-curl -fsS https://campusos.example.com/api/health/ready
-```
-
-### Code rollback
-
-```bash
-PREV="$(cat /tmp/campusos.last_good_commit)"
-sudo -u campusos git -C /opt/campusos checkout "$PREV"
-sudo -u campusos bash -c 'cd /opt/campusos/frontend && pnpm build'
-sudo systemctl restart campusos-backend campusos-frontend
-curl -fsS https://campusos.example.com/api/health/ready
-```
+1. **Health checks**: `GET https://<your-frontend-domain>/api/health/live` and `/api/health/ready` both return `200` with `"status": "ok"`.
+2. **Cookies**: Sign in as a student and inspect browser DevTools → Application → Cookies:
+   - `ecampus_session` has `HttpOnly`, `Secure`, `SameSite=Lax`, and ~400-day expiry.
+   - `campusos_csrf` has `Secure`, `SameSite=Lax`.
+3. **Sync progress & cooldown**:
+   - First login runs a full SSE sync immediately.
+   - Click manual Sync on the dashboard → succeeds → Sync button disables with a `10:00` countdown. Refreshing the page or opening a second device shows the exact same remaining countdown enforced by Neon.
+   - Logging out and logging back in triggers a full sync immediately regardless of the cooldown.
+4. **Render restart persistence**:
+   - In Render Dashboard, trigger **Manual Deploy → Restart service**.
+   - Refresh the browser: student stays logged in, cooldown state persists, and any uploaded event posters still load (stored in Neon PostgreSQL).
+5. **Logout & Log out of all devices**:
+   - Settings → **Log out of all devices** invalidates sessions on every open browser/device and deletes stored encrypted passwords.
 
 ---
 
-## 9. Logs & Secret Rotation
+## 7. Updating, Backups, & Secret Rotation
 
-### Inspect structured PII-free logs
+### Deploying updates
+
+- Push to `main`:
+  - **Render** automatically installs dependencies, runs `preDeployCommand: alembic upgrade head` against Neon (`DIRECT_DATABASE_URL`), and performs a zero-downtime swap once `/api/health/live` passes.
+  - **Vercel** automatically builds and deploys `frontend/`.
+
+### Encrypted offline backups (optional alongside Neon PITR)
 
 ```bash
-sudo journalctl -u campusos-backend -f -n 100
-sudo journalctl -u campusos-frontend -f -n 100
-sudo journalctl -u caddy -f -n 100
+export DATABASE_URL="postgresql://<user>:<pass>@ep-xxx.<region>.aws.neon.tech/neondb?sslmode=require"
+export BACKUP_ENCRYPTION_KEY="$(openssl rand -hex 32)" # Save offline!
+export BACKUP_DIR="./backups"
+
+./scripts/backup.sh
+# Restore into a target Neon branch/database:
+./scripts/restore.sh ./backups/campusos-backup-<TIMESTAMP>.tar.gz.enc --target-db-url "$TARGET_NEON_DIRECT_URL"
 ```
 
-Every outbound portal request logs only sanitized URLs, HTTP status, redirect chain, elapsed milliseconds, and root exception class — never passwords, cookies, or roll numbers.
-
-### Rotate `ENCRYPTION_KEY` without downtime
+### Rotating `ENCRYPTION_KEY` without downtime
 
 CampusOS uses `MultiFernet`:
-1. Generate a new key (`NEW_KEY`).
-2. Update `/opt/campusos/backend/.env`: `ENCRYPTION_KEY=<NEW_KEY>,<OLD_KEY>` (newest key **first**).
-3. Run `sudo systemctl restart campusos-backend`.
+1. Generate a new Fernet key (`NEW_KEY`).
+2. In Render Dashboard → Environment, set `ENCRYPTION_KEY=<NEW_KEY>,<OLD_KEY>` (newest key **first**).
+3. Save & deploy — existing encrypted passwords and portal cookies decrypt cleanly with `<OLD_KEY>` while new writes encrypt with `<NEW_KEY>`.

@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Awaitable, Callable, Iterator
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable, Iterator, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -491,6 +493,25 @@ def save_dataset_safely(
             "lastSyncedAt": existing.get("updatedAt"),
         }
 
+    # Never overwrite cached courses credits with 0 when Studzone2 course selection failed
+    if (
+        dataset_key == "courses"
+        and existing is not None
+        and existing.get("status") == "ready"
+        and isinstance(existing.get("data"), dict)
+        and int(existing["data"].get("totalCredits") or 0) > 0
+        and isinstance(result.get("data"), dict)
+        and int(result["data"].get("totalCredits") or 0) == 0
+    ):
+        return {
+            "status": "error",
+            "data": existing["data"],
+            "message": "Studzone2 course credit details unavailable (showing cached data)",
+            "errorType": "partial_html",
+            "preservedCached": True,
+            "lastSyncedAt": existing.get("updatedAt"),
+        }
+
     # Atomic single-transaction persistence per dataset
     if dataset_key == "profile" and status_in == "ready" and isinstance(result.get("data"), dict):
         pdata_in = dict(result["data"])
@@ -519,17 +540,20 @@ def save_dataset_safely(
             "preservedCached": False,
         }
 
+    saved_message = "Yet to be Published" if status_in == "not_published" else result.get("message")
+
     if dataset_key == "internal_marks":
         term_upd = _extract_internal_marks_term_update(term_key, result)
         fetched_at = db.save_internal_marks_dataset_atomic(
             roll_number,
             status=status_in,
             payload=result.get("data"),
-            message=result.get("message"),
+            message=saved_message,
             **term_upd,
         )
         return {
             **result,
+            "message": saved_message,
             "lastSyncedAt": fetched_at,
             "preservedCached": False,
         }
@@ -539,10 +563,11 @@ def save_dataset_safely(
         dataset_key,
         status_in,
         result.get("data"),
-        result.get("message"),
+        saved_message,
     )
     return {
         **result,
+        "message": saved_message,
         "lastSyncedAt": fetched_at,
         "preservedCached": False,
     }
@@ -596,6 +621,15 @@ def save_attendance_safely(
         )
         preserved["lastCheckedAt"] = utc_now_iso()
         updated_up_to = (preserved.get("lastSyncedDate") or "").strip()
+        if not updated_up_to:
+            to_dates = [
+                str(c.get("attendanceTo") or "").strip()
+                for c in (preserved.get("courses") or [])
+                if isinstance(c, dict) and str(c.get("attendanceTo") or "").strip()
+            ]
+            if to_dates:
+                updated_up_to = max(to_dates)
+                preserved["lastSyncedDate"] = updated_up_to
         note = (
             f"Attendance up to {updated_up_to}"
             if updated_up_to
@@ -744,6 +778,7 @@ def _build_initial_steps_state(
                 "errorType": None,
                 "lastSyncedAt": cached_at,
                 "preservedCached": False,
+                "refreshedInRun": False,
             }
         else:
             st = (snap or {}).get("status")
@@ -764,8 +799,92 @@ def _build_initial_steps_state(
                 "errorType": None,
                 "lastSyncedAt": cached_at,
                 "preservedCached": False,
+                "refreshedInRun": False,
             }
     return out
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_student_sync_policy(
+    student: dict[str, Any] | None,
+    *,
+    manual_cooldown_seconds: int = 600,
+    failed_retry_cooldown_seconds: int = 60,
+    stale_threshold_hours: float = 6.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Computes server-authoritative sync cooldowns and stale-data state from PostgreSQL timestamps:
+    - 10-minute manual sync cooldown after a successful manual sync (`last_manual_sync_at`).
+    - 1-minute failed-item retry cooldown after a sync/retry leaves failed items (`last_failed_sync_at`).
+    - Configurable stale-data threshold (default 6h) from `last_successful_sync_at`.
+    """
+    stu = student or {}
+    now_dt = now or datetime.now(timezone.utc)
+
+    manual_rem = 0
+    manual_until_iso: str | None = None
+    last_manual_dt = _parse_iso_utc(stu.get("last_manual_sync_at"))
+    if last_manual_dt is not None and manual_cooldown_seconds > 0:
+        manual_until = last_manual_dt + timedelta(seconds=int(manual_cooldown_seconds))
+        diff = (manual_until - now_dt).total_seconds()
+        if diff > 0:
+            manual_rem = max(1, math.ceil(diff))
+            manual_until_iso = manual_until.isoformat()
+
+    failed_rem = 0
+    failed_until_iso: str | None = None
+    last_failed_dt = _parse_iso_utc(stu.get("last_failed_sync_at"))
+    if last_failed_dt is not None and failed_retry_cooldown_seconds > 0:
+        failed_until = last_failed_dt + timedelta(seconds=int(failed_retry_cooldown_seconds))
+        diff_f = (failed_until - now_dt).total_seconds()
+        if diff_f > 0:
+            failed_rem = max(1, math.ceil(diff_f))
+            failed_until_iso = failed_until.isoformat()
+
+    last_success_raw = stu.get("last_successful_sync_at")
+    if (
+        not last_success_raw
+        and stu.get("last_synced_at")
+        and (stu.get("last_sync_status") or "ok") == "ok"
+    ):
+        last_success_raw = stu.get("last_synced_at")
+    last_success_dt = _parse_iso_utc(last_success_raw)
+    stale_seconds = max(1, int(round(float(stale_threshold_hours) * 3600.0)))
+    if last_success_dt is None:
+        is_stale = True
+        stale_after_iso: str | None = None
+    else:
+        stale_after_dt = last_success_dt + timedelta(seconds=stale_seconds)
+        is_stale = now_dt >= stale_after_dt
+        stale_after_iso = stale_after_dt.isoformat()
+
+    return {
+        "lastSuccessfulSyncAt": last_success_raw,
+        "manualSyncCooldownSeconds": manual_rem,
+        "manualSyncCooldownUntil": manual_until_iso,
+        "failedRetryCooldownSeconds": failed_rem,
+        "failedRetryCooldownUntil": failed_until_iso,
+        "staleSyncThresholdHours": float(stale_threshold_hours),
+        "staleAfterAt": stale_after_iso,
+        "isDataStale": is_stale,
+    }
 
 
 def build_student_sync_status(
@@ -776,6 +895,10 @@ def build_student_sync_status(
     active_run_id: str | None = None,
     throttle_rem: int = 0,
     throttle_reason: str | None = None,
+    manual_cooldown_seconds: int = 600,
+    failed_retry_cooldown_seconds: int = 60,
+    stale_threshold_hours: float = 6.0,
+    password_changed_required: bool = False,
 ) -> dict[str, Any]:
     """Builds the authoritative sync status snapshot for `/api/sync/status` & reconnect flows."""
     norm_roll = roll_number.strip().upper()
@@ -805,6 +928,7 @@ def build_student_sync_status(
             err_type = run_step.get("errorType")
             last_synced = run_step.get("lastSyncedAt") or db_last_synced
             preserved = bool(run_step.get("preservedCached"))
+            refreshed = bool(run_step.get("refreshedInRun", state == "done" and not preserved))
         elif db_snap:
             st = db_snap.get("status")
             state = "done" if st == "ready" else ("not_published" if st == "not_published" else "error")
@@ -812,6 +936,7 @@ def build_student_sync_status(
             err_type = "unknown" if state == "error" else None
             last_synced = db_last_synced
             preserved = False
+            refreshed = state == "done"
         else:
             state = "pending"
             st = None
@@ -819,6 +944,7 @@ def build_student_sync_status(
             err_type = None
             last_synced = None
             preserved = False
+            refreshed = False
 
         if state in ("done", "not_published", "error"):
             completed_count += 1
@@ -835,6 +961,7 @@ def build_student_sync_status(
                 "errorType": err_type,
                 "lastSyncedAt": last_synced,
                 "preservedCached": preserved,
+                "refreshedInRun": refreshed,
             }
         )
 
@@ -849,10 +976,21 @@ def build_student_sync_status(
         overall_status = "idle"
 
     error_code = (latest_run or {}).get("errorCode")
+    pw_changed = bool(password_changed_required or error_code == "password_changed")
     reauth_required = bool(
-        error_code == "reauth_required"
+        pw_changed
+        or error_code == "reauth_required"
         or student.get("last_sync_status") == "session_expired"
-        or any(d.get("errorType") == "session_expired" for d in datasets_out)
+        or any(
+            d.get("state") == "error" and d.get("errorType") == "session_expired"
+            for d in datasets_out
+        )
+    )
+    policy = compute_student_sync_policy(
+        student,
+        manual_cooldown_seconds=manual_cooldown_seconds,
+        failed_retry_cooldown_seconds=failed_retry_cooldown_seconds,
+        stale_threshold_hours=stale_threshold_hours,
     )
 
     return {
@@ -867,6 +1005,7 @@ def build_student_sync_status(
         "errorCode": error_code,
         "errorMessage": (latest_run or {}).get("errorMessage") or student.get("last_sync_error"),
         "reauthRequired": reauth_required,
+        "passwordChangedRequired": pw_changed,
         "portalThrottledForSeconds": throttle_rem,
         "portalThrottleReason": throttle_reason,
         "completedCount": completed_count,
@@ -874,6 +1013,7 @@ def build_student_sync_status(
         "failedSteps": failed_steps,
         "prunedSimulationsCount": int((latest_run or {}).get("prunedSimulationsCount") or 0),
         "datasets": datasets_out,
+        **policy,
     }
 
 
@@ -892,14 +1032,20 @@ def execute_full_sync(
     on_progress_heartbeat: Callable[[], None] | None = None,
     target_steps: list[str] | None = None,
     relogin_fn: Callable[[], PortalSessions] | None = None,
+    portal_relogin_fn: Callable[[Literal["sz1", "sz2"]], Any] | None = None,
+    on_invalid_credentials: Callable[[], None] | None = None,
     on_sessions_rotated: Callable[[PortalSessions], None] | None = None,
     run_id: str | None = None,
     mode: str = "full",
+    trigger: Literal["manual", "login", "auto", "retry"] = "manual",
+    manual_cooldown_seconds: int = 600,
+    failed_retry_cooldown_seconds: int = 60,
+    stale_threshold_hours: float = 6.0,
 ) -> dict[str, Any]:
     """
     Executes requested dataset fetches independently across Studzone 1, Studzone 2,
-    and Academic Schedule with validation, single-transaction saves, single consented
-    auto re-login, and PII-free step logging.
+    and Academic Schedule with strict per-portal serialization, validation, single-transaction
+    saves, single per-portal auto re-login, and PII-free step logging.
     """
     run_t0 = time.monotonic()
     norm_roll = roll_number.strip().upper()
@@ -908,12 +1054,18 @@ def execute_full_sync(
     total_steps = len(SYNC_STEPS)
 
     state_lock = threading.Lock()
-    relogin_lock = threading.Lock()
+    sz2_step_lock = threading.Lock()
+    relogin_locks: dict[str, threading.Lock] = {"sz1": threading.Lock(), "sz2": threading.Lock()}
     session_holder: dict[str, PortalSessions] = {"current": sessions}
-    relogin_state: dict[str, Any] = {"attempted": False, "succeeded": False, "failed_reason": None}
+    portal_gen: dict[str, int] = {"sz1": 0, "sz2": 0}
+    relogin_state: dict[str, dict[str, Any]] = {
+        "sz1": {"attempted": False, "succeeded": False, "failed_reason": None},
+        "sz2": {"attempted": False, "succeeded": False, "failed_reason": None},
+    }
     expired_portals: set[str] = set()
     throttled_exc_box: list[PortalThrottledError] = []
     reauth_required_box = [False]
+    password_changed_box = [False]
     pruned_count_box = [0]
     error_types_seen: list[str] = []
 
@@ -1035,6 +1187,7 @@ def execute_full_sync(
 
         with state_lock:
             last_synced = result.get("lastSyncedAt") or steps_map[key].get("lastSyncedAt")
+            refreshed_in_run = bool(state == "done" and not preserved)
             steps_map[key].update(
                 {
                     "state": state,
@@ -1043,6 +1196,7 @@ def execute_full_sync(
                     "errorType": None if err_out == "none" else err_out,
                     "lastSyncedAt": last_synced,
                     "preservedCached": preserved,
+                    "refreshedInRun": refreshed_in_run,
                     "elapsedMs": round(elapsed_ms, 1),
                     "rowsParsed": rows_parsed,
                 }
@@ -1061,6 +1215,7 @@ def execute_full_sync(
             "errorType": None if err_out == "none" else err_out,
             "lastSyncedAt": last_synced,
             "preservedCached": preserved,
+            "refreshedInRun": refreshed_in_run,
             "elapsedMs": round(elapsed_ms, 1),
             "rowsParsed": rows_parsed,
             "completedCount": cc,
@@ -1071,37 +1226,95 @@ def execute_full_sync(
         emit("step_update", payload)
         _persist_run_progress()
 
-    def _try_single_relogin(portal_tag: str) -> bool:
-        if relogin_fn is None:
+    def _try_single_relogin(portal_tag: str, used_gen: dict[str, int]) -> bool:
+        p: Literal["sz1", "sz2"] = "sz2" if portal_tag == "sz2" else "sz1"
+        if portal_relogin_fn is None and relogin_fn is None:
             reauth_required_box[0] = True
-            expired_portals.add(portal_tag)
+            expired_portals.add(p)
             return False
-        with relogin_lock:
-            if relogin_state["attempted"]:
-                if not relogin_state["succeeded"]:
-                    reauth_required_box[0] = True
-                    expired_portals.add(portal_tag)
-                return bool(relogin_state["succeeded"])
-            relogin_state["attempted"] = True
+        with relogin_locks[p]:
+            if relogin_state[p]["attempted"]:
+                if relogin_state[p]["succeeded"] and portal_gen[p] > used_gen[p]:
+                    return True
+                reauth_required_box[0] = True
+                expired_portals.add(p)
+                return False
+            relogin_state[p]["attempted"] = True
             try:
-                fresh = relogin_fn()
-                session_holder["current"] = fresh
-                relogin_state["succeeded"] = True
+                if portal_relogin_fn is not None:
+                    res_login = portal_relogin_fn(p)
+                    if isinstance(res_login, PortalSessions):
+                        new_client = res_login.sz1 if p == "sz1" else res_login.sz2
+                        session_holder["current"].replace_portal_client(p, new_client)
+                    else:
+                        session_holder["current"].replace_portal_client(p, res_login)
+                    portal_gen[p] += 1
+                    relogin_state[p]["succeeded"] = True
+                else:
+                    assert relogin_fn is not None
+                    fresh = relogin_fn()
+                    session_holder["current"] = fresh
+                    portal_gen["sz1"] += 1
+                    portal_gen["sz2"] += 1
+                    relogin_state["sz1"]["attempted"] = True
+                    relogin_state["sz2"]["attempted"] = True
+                    relogin_state["sz1"]["succeeded"] = True
+                    relogin_state["sz2"]["succeeded"] = True
                 if on_sessions_rotated:
                     try:
-                        on_sessions_rotated(fresh)
+                        on_sessions_rotated(session_holder["current"])
                     except Exception:
                         pass
                 return True
-            except Exception as exc:
-                relogin_state["succeeded"] = False
-                relogin_state["failed_reason"] = str(exc)
+            except InvalidCredentialsError as exc:
+                relogin_state[p]["succeeded"] = False
+                relogin_state[p]["failed_reason"] = str(exc)
                 reauth_required_box[0] = True
-                expired_portals.add(portal_tag)
+                password_changed_box[0] = True
+                expired_portals.add("sz1")
+                expired_portals.add("sz2")
+                if on_invalid_credentials:
+                    try:
+                        on_invalid_credentials()
+                    except Exception:
+                        pass
+                return False
+            except Exception as exc:
+                relogin_state[p]["succeeded"] = False
+                relogin_state[p]["failed_reason"] = str(exc)
+                reauth_required_box[0] = True
+                expired_portals.add(p)
                 return False
 
     def _safe_error_preserve(key: str, err_msg: str, err_type: str) -> dict[str, Any]:
         """Never re-crashes on DB error; returns cached-safe error result."""
+        if key == "attendance":
+            try:
+                saved_att, _ = save_attendance_safely(
+                    db,
+                    norm_roll,
+                    {"status": "error", "data": None, "message": err_msg, "errorType": err_type},
+                )
+                return {
+                    "status": "error",
+                    "data": saved_att.get("data"),
+                    "message": (
+                        f"{err_msg} ({saved_att.get('message')})"
+                        if saved_att.get("preservedCached") and saved_att.get("message")
+                        else err_msg
+                    ),
+                    "errorType": err_type,
+                    "preservedCached": bool(saved_att.get("preservedCached")),
+                    "lastSyncedAt": saved_att.get("lastSyncedAt"),
+                }
+            except Exception:
+                return {
+                    "status": "error",
+                    "data": None,
+                    "message": err_msg,
+                    "errorType": err_type,
+                    "preservedCached": False,
+                }
         try:
             return save_dataset_safely(
                 db,
@@ -1127,13 +1340,23 @@ def execute_full_sync(
             raise PortalSessionExpiredError(
                 "Portal session expired. Please sign in again.", portal=portal_tag  # type: ignore[arg-type]
             )
-        try:
-            return fn(session_holder["current"]), False
-        except PortalSessionExpiredError as exc:
-            p = exc.portal if exc.portal in ("sz1", "sz2") else portal_tag
-            if _try_single_relogin(p):
-                return fn(session_holder["current"]), True
-            raise
+        recovered_portals: set[str] = set()
+        relogin_used = False
+        while True:
+            used_gen = dict(portal_gen)
+            try:
+                return fn(session_holder["current"]), relogin_used
+            except PortalSessionExpiredError as exc:
+                p = exc.portal if exc.portal in ("sz1", "sz2") else portal_tag
+                if p in recovered_portals:
+                    reauth_required_box[0] = True
+                    expired_portals.add(p)
+                    raise
+                if _try_single_relogin(p, used_gen):
+                    recovered_portals.add(p)
+                    relogin_used = True
+                    continue
+                raise
 
     def run_profile() -> None:
         if "profile" not in target_set:
@@ -1263,18 +1486,14 @@ def execute_full_sync(
             emit_step_finish("courses", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     def run_sz1_track() -> None:
-        run_profile()
         if throttled_exc_box:
-            for rem_key in ("courses", "timetable", "internal_marks", "ca_timetable", "attendance"):
+            for rem_key in ("internal_marks", "ca_timetable", "courses", "timetable", "attendance"):
                 if rem_key in target_set and steps_map[rem_key]["state"] == "pending":
                     saved = _safe_error_preserve(rem_key, str(throttled_exc_box[0]), "throttled")
                     emit_step_finish(rem_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
             return
 
-        run_courses()
-
         for step_key, fn_factory in (
-            ("timetable", lambda s: fetch_timetable(s, credits_by_code=shared["credits_map"])),
             (
                 "internal_marks",
                 lambda s: _run_internal_marks_step(
@@ -1322,6 +1541,50 @@ def execute_full_sync(
                 err_t = classify_error_type(exc)
                 saved = _safe_error_preserve(step_key, f"{step_key} error: {type(exc).__name__}", err_t)
                 emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
+
+        # Wait for grades so courses reuses raw_cs_html without overlapping sz2
+        if "courses" in target_set:
+            if shared.get("raw_cs_html") is None:
+                with sz2_step_lock:
+                    run_courses()
+            else:
+                run_courses()
+
+        if "timetable" in target_set:
+            t0 = time.monotonic()
+            if throttled_exc_box:
+                saved = _safe_error_preserve("timetable", str(throttled_exc_box[0]), "throttled")
+                emit_step_finish("timetable", saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
+            else:
+                emit_step_start("timetable")
+                try:
+                    res, relogin_used = _run_with_relogin(
+                        "timetable",
+                        "sz1",
+                        lambda s: fetch_timetable(s, credits_by_code=shared["credits_map"]),
+                    )
+                    saved = save_dataset_safely(db, norm_roll, "timetable", res)
+                    emit_step_finish(
+                        "timetable",
+                        saved,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        http_status=int(res.get("httpStatus") or 0),
+                        error_type=classify_error_type(result=saved),
+                        relogin_used=relogin_used,
+                    )
+                except PortalThrottledError as exc:
+                    if not throttled_exc_box:
+                        throttled_exc_box.append(exc)
+                    saved = _safe_error_preserve("timetable", str(exc), "throttled")
+                    emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
+                except PortalSessionExpiredError as exc:
+                    reauth_required_box[0] = True
+                    saved = _safe_error_preserve("timetable", str(exc), "session_expired")
+                    emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
+                except Exception as exc:
+                    err_t = classify_error_type(exc)
+                    saved = _safe_error_preserve("timetable", f"timetable error: {type(exc).__name__}", err_t)
+                    emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
         if "attendance" in target_set:
             t0 = time.monotonic()
@@ -1379,7 +1642,8 @@ def execute_full_sync(
                 emit_step_finish("attendance", saved_att, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     def run_sz2_track() -> None:
-        run_grades()
+        with sz2_step_lock:
+            run_grades()
 
         for step_key, fn_factory in (
             ("exam_timetable", lambda s: fetch_exam_timetable(s)),
@@ -1387,36 +1651,37 @@ def execute_full_sync(
         ):
             if step_key not in target_set:
                 continue
-            t0 = time.monotonic()
-            if throttled_exc_box:
-                saved = _safe_error_preserve(step_key, str(throttled_exc_box[0]), "throttled")
-                emit_step_finish(step_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
-                continue
-            emit_step_start(step_key)
-            try:
-                res, relogin_used = _run_with_relogin(step_key, "sz2", fn_factory)
-                saved = save_dataset_safely(db, norm_roll, step_key, res)
-                emit_step_finish(
-                    step_key,
-                    saved,
-                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                    http_status=int(res.get("httpStatus") or 0),
-                    error_type=classify_error_type(result=saved),
-                    relogin_used=relogin_used,
-                )
-            except PortalThrottledError as exc:
-                if not throttled_exc_box:
-                    throttled_exc_box.append(exc)
-                saved = _safe_error_preserve(step_key, str(exc), "throttled")
-                emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
-            except PortalSessionExpiredError as exc:
-                reauth_required_box[0] = True
-                saved = _safe_error_preserve(step_key, str(exc), "session_expired")
-                emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
-            except Exception as exc:
-                err_t = classify_error_type(exc)
-                saved = _safe_error_preserve(step_key, f"{step_key} error: {type(exc).__name__}", err_t)
-                emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
+            with sz2_step_lock:
+                t0 = time.monotonic()
+                if throttled_exc_box:
+                    saved = _safe_error_preserve(step_key, str(throttled_exc_box[0]), "throttled")
+                    emit_step_finish(step_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
+                    continue
+                emit_step_start(step_key)
+                try:
+                    res, relogin_used = _run_with_relogin(step_key, "sz2", fn_factory)
+                    saved = save_dataset_safely(db, norm_roll, step_key, res)
+                    emit_step_finish(
+                        step_key,
+                        saved,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        http_status=int(res.get("httpStatus") or 0),
+                        error_type=classify_error_type(result=saved),
+                        relogin_used=relogin_used,
+                    )
+                except PortalThrottledError as exc:
+                    if not throttled_exc_box:
+                        throttled_exc_box.append(exc)
+                    saved = _safe_error_preserve(step_key, str(exc), "throttled")
+                    emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
+                except PortalSessionExpiredError as exc:
+                    reauth_required_box[0] = True
+                    saved = _safe_error_preserve(step_key, str(exc), "session_expired")
+                    emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
+                except Exception as exc:
+                    err_t = classify_error_type(exc)
+                    saved = _safe_error_preserve(step_key, f"{step_key} error: {type(exc).__name__}", err_t)
+                    emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     def run_schedule_track() -> None:
         if "holidays" not in target_set:
@@ -1444,6 +1709,9 @@ def execute_full_sync(
             saved = _safe_error_preserve("holidays", f"Holidays error: {type(exc).__name__}", err_t)
             emit_step_finish("holidays", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
+    # Run profile first (touches both portals without any concurrent traffic),
+    # then run sz1, sz2, and public schedule strictly serialized per portal.
+    run_profile()
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1 = pool.submit(run_sz1_track)
         f2 = pool.submit(run_sz2_track)
@@ -1458,9 +1726,27 @@ def execute_full_sync(
 
     # Update student sync status in DB (safely catching DB errors so summary still emits)
     synced_at = utc_now_iso()
+    is_auth_only_failure = bool(
+        reauth_required_box[0]
+        and not throttled_exc_box
+        and error_types_seen
+        and all(e == "session_expired" for e in error_types_seen)
+    )
+    should_mark_failed = bool(failed_steps) and not is_auth_only_failure
     try:
         if throttled_exc_box and target_all_failed:
-            db.set_sync_attempt_status(norm_roll, "portal_throttled", str(throttled_exc_box[0]))
+            db.set_sync_attempt_status(
+                norm_roll, "portal_throttled", str(throttled_exc_box[0]), mark_failed=True
+            )
+            student = db.get_student(norm_roll) or {}
+            synced_at = student.get("last_synced_at") or synced_at
+        elif password_changed_box[0] and target_all_failed:
+            db.set_sync_attempt_status(
+                norm_roll,
+                "session_expired",
+                "Your PSG Tech portal password appears to have changed. Enter your new password to sync.",
+                mark_failed=False,
+            )
             student = db.get_student(norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
         elif reauth_required_box[0] and target_all_failed:
@@ -1468,6 +1754,7 @@ def execute_full_sync(
                 norm_roll,
                 "session_expired",
                 "Your portal session expired. Sign in again to refresh live data.",
+                mark_failed=False,
             )
             student = db.get_student(norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
@@ -1476,6 +1763,7 @@ def execute_full_sync(
                 norm_roll,
                 "portal_unavailable",
                 "The college portal could not be reached. Showing cached data.",
+                mark_failed=True,
             )
             student = db.get_student(norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
@@ -1490,6 +1778,10 @@ def execute_full_sync(
                 norm_roll,
                 sync_status=sync_status,
                 sync_error=sync_err,
+                mark_successful=(not failed_steps),
+                mark_manual_success=(not failed_steps and trigger == "manual"),
+                mark_failed=should_mark_failed,
+                clear_failed=(not failed_steps),
             )
     except Exception:
         pass
@@ -1499,6 +1791,12 @@ def execute_full_sync(
     if throttled_exc_box:
         err_code = "portal_throttled"
         err_msg = str(throttled_exc_box[0])
+    elif password_changed_box[0]:
+        err_code = "password_changed"
+        err_msg = (
+            "Your PSG Tech portal password appears to have changed. "
+            "Enter your new password to sync — CampusOS did not retry the old password."
+        )
     elif reauth_required_box[0]:
         err_code = "reauth_required"
         err_msg = "Your portal session expired. Sign in again to refresh failed items."
@@ -1528,22 +1826,36 @@ def execute_full_sync(
         total=total_steps,
         elapsed_ms=(time.monotonic() - run_t0) * 1000.0,
         error_types=error_types_seen,
-        relogin_used=bool(relogin_state["succeeded"]),
+        relogin_used=any(bool(st["succeeded"]) for st in relogin_state.values()),
+    )
+
+    try:
+        student_after = db.get_student(norm_roll) or {}
+    except Exception:
+        student_after = {}
+    policy = compute_student_sync_policy(
+        student_after,
+        manual_cooldown_seconds=manual_cooldown_seconds,
+        failed_retry_cooldown_seconds=failed_retry_cooldown_seconds,
+        stale_threshold_hours=stale_threshold_hours,
     )
 
     summary = {
         "runId": run_id,
         "mode": mode,
+        "trigger": trigger,
         "syncOutcome": overall_outcome,
         "lastSyncedAt": synced_at,
         "completedCount": completed_count,
         "totalCount": total_steps,
         "failedSteps": failed_steps,
         "reauthRequired": reauth_required_box[0],
+        "passwordChangedRequired": password_changed_box[0],
         "errorCode": err_code,
         "errorMessage": err_msg,
         "prunedSimulationsCount": pruned_count_box[0],
         "datasets": [steps_map[k] for k in ALL_STEP_KEYS],
+        **policy,
     }
     emit("sync_complete", summary)
     return summary
@@ -1612,6 +1924,7 @@ def retry_single_step(
     step_key: str,
     *,
     relogin_fn: Callable[[], PortalSessions] | None = None,
+    on_invalid_credentials: Callable[[], None] | None = None,
     on_sessions_rotated: Callable[[PortalSessions], None] | None = None,
 ) -> dict[str, Any]:
     """Retries a single failed dataset step with validation, atomic save, optional single consented re-login, and logging."""
@@ -1663,8 +1976,17 @@ def retry_single_step(
 
     try:
         res, photo = _run_fetch(active_sessions)
-    except PortalSessionExpiredError:
+    except PortalSessionExpiredError as exc:
         if relogin_fn is None:
+            if step_key == "attendance":
+                try:
+                    save_attendance_safely(
+                        db,
+                        norm_roll,
+                        {"status": "error", "data": None, "message": str(exc), "errorType": "session_expired"},
+                    )
+                except Exception:
+                    pass
             log_sync_step(
                 step=step_key,
                 http_status=401,
@@ -1675,7 +1997,15 @@ def retry_single_step(
                 relogin=False,
             )
             raise
-        active_sessions = relogin_fn()
+        try:
+            active_sessions = relogin_fn()
+        except InvalidCredentialsError:
+            if on_invalid_credentials:
+                try:
+                    on_invalid_credentials()
+                except Exception:
+                    pass
+            raise
         relogin_used = True
         if on_sessions_rotated:
             try:
@@ -1699,6 +2029,12 @@ def retry_single_step(
                 relogin=relogin_used,
                 preserved_cached=bool(saved_att.get("preservedCached")),
             )
+            db.set_sync_attempt_status(
+                norm_roll,
+                "partial",
+                res.get("message") or "Attendance sync failed.",
+                mark_failed=True,
+            )
             student = db.get_student(norm_roll) or {}
             last_synced = saved_att.get("lastSyncedAt") or student.get("last_synced_at") or utc_now_iso()
             return {
@@ -1711,7 +2047,12 @@ def retry_single_step(
                 "lastSyncedAt": last_synced,
                 "preservedCached": bool(saved_att.get("preservedCached")),
             }
-        last_synced = db.set_last_synced(norm_roll)
+        last_synced = db.set_last_synced(
+            norm_roll,
+            mark_successful=False,
+            mark_manual_success=False,
+            clear_failed=False,
+        )
         log_sync_step(
             step=step_key,
             http_status=int(res.get("httpStatus") or 200),
@@ -1750,8 +2091,19 @@ def retry_single_step(
         preserved_cached=bool(saved.get("preservedCached")),
     )
     if saved.get("status") != "error":
-        last_synced = db.set_last_synced(norm_roll)
+        last_synced = db.set_last_synced(
+            norm_roll,
+            mark_successful=False,
+            mark_manual_success=False,
+            clear_failed=False,
+        )
     else:
+        db.set_sync_attempt_status(
+            norm_roll,
+            "partial",
+            saved.get("message") or f"{STEP_LABEL_MAP[step_key]} sync failed.",
+            mark_failed=True,
+        )
         student = db.get_student(norm_roll) or {}
         last_synced = saved.get("lastSyncedAt") or student.get("last_synced_at") or utc_now_iso()
     return {
@@ -1767,6 +2119,7 @@ def retry_single_step(
         "message": saved.get("message"),
         "lastSyncedAt": saved.get("lastSyncedAt") or last_synced,
         "preservedCached": bool(saved.get("preservedCached")),
+        "refreshedInRun": bool(saved["status"] == "ready" and not saved.get("preservedCached")),
     }
 
 
@@ -1809,19 +2162,26 @@ async def async_execute_full_sync(
     on_progress_heartbeat: Callable[[], None] | None = None,
     target_steps: list[str] | None = None,
     relogin_fn: Callable[[], Awaitable[AsyncPortalSessions | PortalSessions]] | None = None,
+    portal_relogin_fn: Callable[[Literal["sz1", "sz2"]], Awaitable[Any]] | None = None,
+    on_invalid_credentials: Callable[[], None] | None = None,
     on_sessions_rotated: Callable[[AsyncPortalSessions | PortalSessions], Any] | None = None,
     run_id: str | None = None,
     mode: str = "full",
+    trigger: Literal["manual", "login", "auto", "retry"] = "manual",
     step_timeout_seconds: float = 45.0,
+    manual_cooldown_seconds: int = 600,
+    failed_retry_cooldown_seconds: int = 60,
+    stale_threshold_hours: float = 6.0,
 ) -> dict[str, Any]:
     """
     Async full-or-partial dataset sync across Studzone 1, Studzone 2, and Academic Schedule:
-    - Each dataset runs independently with its own timeout and error boundary.
+    - Each portal's requests execute strictly sequentially within its own isolated session
+      (zero overlapping/interleaved requests on Studzone1 or Studzone2).
     - Every dataset is validated before saving and persisted in ONE atomic transaction.
-    - Mid-sync expired sessions trigger at most ONE auto re-login (ONLY if `relogin_fn` is
-      supplied, i.e., student explicitly consented to storing their password).
-    - Emits PII-free structured step logs and updates persisted `sync_runs` progress for
-      seamless browser disconnect/reconnect and server-restart recovery.
+    - Mid-sync expired sessions trigger at most ONE auto re-login per expired portal
+      (using the short-lived in-memory password for this sync, or consented encrypted password),
+      resuming only the failed pages; wrong passwords are NEVER retried.
+    - Emits PII-free structured step logs and updates persisted `sync_runs` progress.
     """
     run_t0 = time.monotonic()
     norm_roll = roll_number.strip().upper()
@@ -1829,13 +2189,20 @@ async def async_execute_full_sync(
     target_set = set(active_targets)
     total_steps = len(SYNC_STEPS)
 
-    relogin_lock = asyncio.Lock()
+    sz2_step_lock = asyncio.Lock()
+    relogin_locks: dict[str, asyncio.Lock] = {"sz1": asyncio.Lock(), "sz2": asyncio.Lock()}
     session_holder: dict[str, AsyncPortalSessions] = {"current": sessions}
     sessions_to_close: list[AsyncPortalSessions] = []
-    relogin_state: dict[str, Any] = {"attempted": False, "succeeded": False, "failed_reason": None}
+    clients_to_close: list[Any] = []
+    portal_gen: dict[str, int] = {"sz1": 0, "sz2": 0}
+    relogin_state: dict[str, dict[str, Any]] = {
+        "sz1": {"attempted": False, "succeeded": False, "failed_reason": None},
+        "sz2": {"attempted": False, "succeeded": False, "failed_reason": None},
+    }
     expired_portals: set[str] = set()
     throttled_exc_box: list[PortalThrottledError] = []
     reauth_required_box = [False]
+    password_changed_box = [False]
     pruned_count_box = [0]
     error_types_seen: list[str] = []
 
@@ -1955,6 +2322,7 @@ async def async_execute_full_sync(
         )
 
         last_synced = result.get("lastSyncedAt") or steps_map[key].get("lastSyncedAt")
+        refreshed_in_run = bool(state == "done" and not preserved)
         steps_map[key].update(
             {
                 "state": state,
@@ -1963,6 +2331,7 @@ async def async_execute_full_sync(
                 "errorType": None if err_out == "none" else err_out,
                 "lastSyncedAt": last_synced,
                 "preservedCached": preserved,
+                "refreshedInRun": refreshed_in_run,
                 "elapsedMs": round(elapsed_ms, 1),
                 "rowsParsed": rows_parsed,
             }
@@ -1981,6 +2350,7 @@ async def async_execute_full_sync(
             "errorType": None if err_out == "none" else err_out,
             "lastSyncedAt": last_synced,
             "preservedCached": preserved,
+            "refreshedInRun": refreshed_in_run,
             "elapsedMs": round(elapsed_ms, 1),
             "rowsParsed": rows_parsed,
             "completedCount": cc,
@@ -1992,58 +2362,121 @@ async def async_execute_full_sync(
         await _persist_run_progress()
 
     async def _try_single_relogin(
-        portal_tag: str, failed_session: AsyncPortalSessions
+        portal_tag: str,
+        failed_session: AsyncPortalSessions,
+        used_gen: dict[str, int],
     ) -> bool:
-        if relogin_fn is None:
+        p: Literal["sz1", "sz2"] = "sz2" if portal_tag == "sz2" else "sz1"
+        if portal_relogin_fn is None and relogin_fn is None:
             reauth_required_box[0] = True
-            expired_portals.add(portal_tag)
+            expired_portals.add(p)
             return False
-        async with relogin_lock:
-            # If another track already re-logged in AFTER we grabbed `failed_session`,
-            # switch to the freshly authenticated session without re-logging in again!
-            if relogin_state["attempted"]:
-                if relogin_state["succeeded"] and session_holder["current"] is not failed_session:
+        async with relogin_locks[p]:
+            # If another step already recovered portal `p` AFTER we started, reuse it!
+            if relogin_state[p]["attempted"]:
+                if relogin_state[p]["succeeded"] and (
+                    portal_gen[p] > used_gen[p] or session_holder["current"] is not failed_session
+                ):
                     return True
                 reauth_required_box[0] = True
-                expired_portals.add(portal_tag)
+                expired_portals.add(p)
                 return False
-            relogin_state["attempted"] = True
+            relogin_state[p]["attempted"] = True
             try:
-                fresh = await relogin_fn()
-                if not isinstance(fresh, AsyncPortalSessions):
-                    raise RuntimeError("Relogin returned incompatible session type")
-                old = session_holder["current"]
-                session_holder["current"] = fresh
-                relogin_state["succeeded"] = True
-                # Never close `old` mid-flight while sibling tracks may still be reading from it;
-                # defer closing `fresh` (and any intermediate sessions) until gather() finishes.
-                if fresh is not sessions:
-                    sessions_to_close.append(fresh)
+                if portal_relogin_fn is not None:
+                    res_login = await portal_relogin_fn(p)
+                    if isinstance(res_login, AsyncPortalSessions):
+                        new_client = res_login.sz1 if p == "sz1" else res_login.sz2
+                        other_client = res_login.sz2 if p == "sz1" else res_login.sz1
+                        old_client = session_holder["current"].replace_portal_client(p, new_client)
+                        clients_to_close.append(old_client)
+                        clients_to_close.append(other_client)
+                    else:
+                        old_client = session_holder["current"].replace_portal_client(p, res_login)
+                        clients_to_close.append(old_client)
+                    portal_gen[p] += 1
+                    relogin_state[p]["succeeded"] = True
+                else:
+                    assert relogin_fn is not None
+                    fresh = await relogin_fn()
+                    if not isinstance(fresh, AsyncPortalSessions):
+                        raise RuntimeError("Relogin returned incompatible session type")
+                    session_holder["current"] = fresh
+                    portal_gen["sz1"] += 1
+                    portal_gen["sz2"] += 1
+                    relogin_state["sz1"]["attempted"] = True
+                    relogin_state["sz2"]["attempted"] = True
+                    relogin_state["sz1"]["succeeded"] = True
+                    relogin_state["sz2"]["succeeded"] = True
+                    if fresh is not sessions:
+                        sessions_to_close.append(fresh)
                 if on_sessions_rotated:
                     try:
-                        maybe_coro = on_sessions_rotated(fresh)
+                        maybe_coro = on_sessions_rotated(session_holder["current"])
                         if inspect.isawaitable(maybe_coro):
                             await maybe_coro
                     except Exception:
                         pass
                 return True
-            except (InvalidCredentialsError, CaptchaRequiredError, PortalThrottledError) as exc:
-                relogin_state["succeeded"] = False
-                relogin_state["failed_reason"] = str(exc)
+            except InvalidCredentialsError as exc:
+                relogin_state[p]["succeeded"] = False
+                relogin_state[p]["failed_reason"] = str(exc)
                 reauth_required_box[0] = True
-                expired_portals.add(portal_tag)
+                password_changed_box[0] = True
+                expired_portals.add("sz1")
+                expired_portals.add("sz2")
+                if on_invalid_credentials:
+                    try:
+                        on_invalid_credentials()
+                    except Exception:
+                        pass
+                return False
+            except (CaptchaRequiredError, PortalThrottledError) as exc:
+                relogin_state[p]["succeeded"] = False
+                relogin_state[p]["failed_reason"] = str(exc)
+                reauth_required_box[0] = True
+                expired_portals.add(p)
                 if isinstance(exc, PortalThrottledError) and not throttled_exc_box:
                     throttled_exc_box.append(exc)
                 return False
             except Exception as exc:
-                relogin_state["succeeded"] = False
-                relogin_state["failed_reason"] = str(exc)
+                relogin_state[p]["succeeded"] = False
+                relogin_state[p]["failed_reason"] = str(exc)
                 reauth_required_box[0] = True
-                expired_portals.add(portal_tag)
+                expired_portals.add(p)
                 return False
 
     async def _safe_error_preserve(key: str, err_msg: str, err_type: str) -> dict[str, Any]:
         """Never re-crashes on DB error; returns cached-safe error result."""
+        if key == "attendance":
+            try:
+                saved_att, _ = await asyncio.to_thread(
+                    save_attendance_safely,
+                    db,
+                    norm_roll,
+                    {"status": "error", "data": None, "message": err_msg, "errorType": err_type},
+                )
+                return {
+                    "status": "error",
+                    "data": saved_att.get("data"),
+                    "message": (
+                        f"{err_msg} ({saved_att.get('message')})"
+                        if saved_att.get("preservedCached") and saved_att.get("message")
+                        else err_msg
+                    ),
+                    "errorType": err_type,
+                    "preservedCached": bool(saved_att.get("preservedCached")),
+                    "lastSyncedAt": saved_att.get("lastSyncedAt"),
+                }
+            except Exception:
+                return {
+                    "status": "error",
+                    "data": None,
+                    "message": err_msg,
+                    "errorType": err_type,
+                    "preservedCached": False,
+                    "lastSyncedAt": steps_map[key].get("lastSyncedAt"),
+                }
         try:
             return await asyncio.to_thread(
                 save_dataset_safely,
@@ -2071,22 +2504,28 @@ async def async_execute_full_sync(
             raise PortalSessionExpiredError(
                 "Portal session expired. Please sign in again.", portal=portal_tag  # type: ignore[arg-type]
             )
-        used_session = session_holder["current"]
-        try:
-            res = await asyncio.wait_for(
-                coro_factory(used_session),
-                timeout=step_timeout_seconds,
-            )
-            return res, False
-        except PortalSessionExpiredError as exc:
-            p = exc.portal if exc.portal in ("sz1", "sz2") else portal_tag
-            if await _try_single_relogin(p, used_session):
+        recovered_portals: set[str] = set()
+        relogin_used = False
+        while True:
+            used_session = session_holder["current"]
+            used_gen = dict(portal_gen)
+            try:
                 res = await asyncio.wait_for(
-                    coro_factory(session_holder["current"]),
+                    coro_factory(used_session),
                     timeout=step_timeout_seconds,
                 )
-                return res, True
-            raise
+                return res, relogin_used
+            except PortalSessionExpiredError as exc:
+                p = exc.portal if exc.portal in ("sz1", "sz2") else portal_tag
+                if p in recovered_portals:
+                    reauth_required_box[0] = True
+                    expired_portals.add(p)
+                    raise
+                if await _try_single_relogin(p, used_session, used_gen):
+                    recovered_portals.add(p)
+                    relogin_used = True
+                    continue
+                raise
 
     async def run_profile() -> None:
         if "profile" not in target_set:
@@ -2189,17 +2628,29 @@ async def async_execute_full_sync(
         if "courses" not in target_set:
             return
         try:
-            await asyncio.wait_for(grades_done.wait(), timeout=3.0)
+            await asyncio.wait_for(grades_done.wait(), timeout=20.0)
         except asyncio.TimeoutError:
             pass
         t0 = time.monotonic()
         await emit_step_start("courses")
         try:
-            res, relogin_used = await _run_with_relogin(
-                "courses",
-                "sz1",
-                lambda s: async_fetch_courses(s, course_selection_html=shared.get("raw_cs_html")),
-            )
+            if shared.get("raw_cs_html") is None:
+                async with sz2_step_lock:
+                    if "sz2" in expired_portals:
+                        raise PortalSessionExpiredError(
+                            "Portal session expired. Please sign in again.", portal="sz2"
+                        )
+                    res, relogin_used = await _run_with_relogin(
+                        "courses",
+                        "sz1",
+                        lambda s: async_fetch_courses(s, course_selection_html=shared.get("raw_cs_html")),
+                    )
+            else:
+                res, relogin_used = await _run_with_relogin(
+                    "courses",
+                    "sz1",
+                    lambda s: async_fetch_courses(s, course_selection_html=shared.get("raw_cs_html")),
+                )
             if res.get("status") == "ready" and isinstance(res.get("data"), dict):
                 for c in res["data"].get("courses", []):
                     shared["course_names"][c["code"]] = c["name"]
@@ -2232,18 +2683,14 @@ async def async_execute_full_sync(
             await emit_step_finish("courses", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     async def run_sz1_track() -> None:
-        await run_profile()
         if throttled_exc_box:
-            for rem_key in ("courses", "timetable", "internal_marks", "ca_timetable", "attendance"):
+            for rem_key in ("internal_marks", "ca_timetable", "courses", "timetable", "attendance"):
                 if rem_key in target_set and steps_map[rem_key]["state"] == "pending":
                     saved = await _safe_error_preserve(rem_key, str(throttled_exc_box[0]), "throttled")
                     await emit_step_finish(rem_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
             return
 
-        await run_courses()
-
         for step_key, coro_factory in (
-            ("timetable", lambda s: async_fetch_timetable(s, credits_by_code=shared["credits_map"])),
             (
                 "internal_marks",
                 lambda s: _async_run_internal_marks_step(
@@ -2301,6 +2748,52 @@ async def async_execute_full_sync(
                 )
                 saved = await _safe_error_preserve(step_key, msg, err_t)
                 await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
+
+        await run_courses()
+
+        if "timetable" in target_set:
+            t0 = time.monotonic()
+            if throttled_exc_box:
+                saved = await _safe_error_preserve("timetable", str(throttled_exc_box[0]), "throttled")
+                await emit_step_finish("timetable", saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
+            else:
+                await emit_step_start("timetable")
+                try:
+                    res, relogin_used = await _run_with_relogin(
+                        "timetable",
+                        "sz1",
+                        lambda s: async_fetch_timetable(s, credits_by_code=shared["credits_map"]),
+                    )
+                    saved = await asyncio.to_thread(save_dataset_safely, db, norm_roll, "timetable", res)
+                    await emit_step_finish(
+                        "timetable",
+                        saved,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        http_status=int(res.get("httpStatus") or 0),
+                        error_type=classify_error_type(result=saved),
+                        relogin_used=relogin_used,
+                    )
+                except PortalThrottledError as exc:
+                    if not throttled_exc_box:
+                        throttled_exc_box.append(exc)
+                    saved = await _safe_error_preserve("timetable", str(exc), "throttled")
+                    await emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
+                except PortalSessionExpiredError as exc:
+                    reauth_required_box[0] = True
+                    saved = await _safe_error_preserve("timetable", str(exc), "session_expired")
+                    await emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
+                except asyncio.TimeoutError:
+                    saved = await _safe_error_preserve("timetable", f"{STEP_LABEL_MAP['timetable']} timed out.", "timeout")
+                    await emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type="timeout")
+                except Exception as exc:
+                    err_t = classify_error_type(exc)
+                    msg = (
+                        "Database error while saving timetable."
+                        if err_t == "database_error"
+                        else f"timetable error: {type(exc).__name__}"
+                    )
+                    saved = await _safe_error_preserve("timetable", msg, err_t)
+                    await emit_step_finish("timetable", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
         if "attendance" in target_set:
             t0 = time.monotonic()
@@ -2368,7 +2861,8 @@ async def async_execute_full_sync(
                 await emit_step_finish("attendance", saved_att, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     async def run_sz2_track() -> None:
-        await run_grades()
+        async with sz2_step_lock:
+            await run_grades()
 
         for step_key, coro_factory in (
             ("exam_timetable", lambda s: async_fetch_exam_timetable(s)),
@@ -2376,44 +2870,45 @@ async def async_execute_full_sync(
         ):
             if step_key not in target_set:
                 continue
-            t0 = time.monotonic()
-            if throttled_exc_box:
-                saved = await _safe_error_preserve(step_key, str(throttled_exc_box[0]), "throttled")
-                await emit_step_finish(step_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
-                continue
-            await emit_step_start(step_key)
-            try:
-                res, relogin_used = await _run_with_relogin(step_key, "sz2", coro_factory)
-                saved = await asyncio.to_thread(save_dataset_safely, db, norm_roll, step_key, res)
-                await emit_step_finish(
-                    step_key,
-                    saved,
-                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
-                    http_status=int(res.get("httpStatus") or 0),
-                    error_type=classify_error_type(result=saved),
-                    relogin_used=relogin_used,
-                )
-            except PortalThrottledError as exc:
-                if not throttled_exc_box:
-                    throttled_exc_box.append(exc)
-                saved = await _safe_error_preserve(step_key, str(exc), "throttled")
-                await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
-            except PortalSessionExpiredError as exc:
-                reauth_required_box[0] = True
-                saved = await _safe_error_preserve(step_key, str(exc), "session_expired")
-                await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
-            except asyncio.TimeoutError:
-                saved = await _safe_error_preserve(step_key, f"{STEP_LABEL_MAP[step_key]} timed out.", "timeout")
-                await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type="timeout")
-            except Exception as exc:
-                err_t = classify_error_type(exc)
-                msg = (
-                    f"Database error while saving {step_key}."
-                    if err_t == "database_error"
-                    else f"{step_key} error: {type(exc).__name__}"
-                )
-                saved = await _safe_error_preserve(step_key, msg, err_t)
-                await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
+            async with sz2_step_lock:
+                t0 = time.monotonic()
+                if throttled_exc_box:
+                    saved = await _safe_error_preserve(step_key, str(throttled_exc_box[0]), "throttled")
+                    await emit_step_finish(step_key, saved, elapsed_ms=0.0, http_status=429, error_type="throttled")
+                    continue
+                await emit_step_start(step_key)
+                try:
+                    res, relogin_used = await _run_with_relogin(step_key, "sz2", coro_factory)
+                    saved = await asyncio.to_thread(save_dataset_safely, db, norm_roll, step_key, res)
+                    await emit_step_finish(
+                        step_key,
+                        saved,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        http_status=int(res.get("httpStatus") or 0),
+                        error_type=classify_error_type(result=saved),
+                        relogin_used=relogin_used,
+                    )
+                except PortalThrottledError as exc:
+                    if not throttled_exc_box:
+                        throttled_exc_box.append(exc)
+                    saved = await _safe_error_preserve(step_key, str(exc), "throttled")
+                    await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=429, error_type="throttled")
+                except PortalSessionExpiredError as exc:
+                    reauth_required_box[0] = True
+                    saved = await _safe_error_preserve(step_key, str(exc), "session_expired")
+                    await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, http_status=401, error_type="session_expired")
+                except asyncio.TimeoutError:
+                    saved = await _safe_error_preserve(step_key, f"{STEP_LABEL_MAP[step_key]} timed out.", "timeout")
+                    await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type="timeout")
+                except Exception as exc:
+                    err_t = classify_error_type(exc)
+                    msg = (
+                        f"Database error while saving {step_key}."
+                        if err_t == "database_error"
+                        else f"{step_key} error: {type(exc).__name__}"
+                    )
+                    saved = await _safe_error_preserve(step_key, msg, err_t)
+                    await emit_step_finish(step_key, saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     async def run_schedule_track() -> None:
         if "holidays" not in target_set:
@@ -2462,6 +2957,9 @@ async def async_execute_full_sync(
             await emit_step_finish("holidays", saved, elapsed_ms=(time.monotonic() - t0) * 1000.0, error_type=err_t)
 
     try:
+        # Run profile first (alone, zero concurrent portal traffic), then run
+        # sz1, sz2, and public schedule strictly serialized per portal.
+        await run_profile()
         await asyncio.gather(
             run_sz1_track(),
             run_sz2_track(),
@@ -2482,6 +2980,13 @@ async def async_execute_full_sync(
                     await s_close.aclose()
                 except Exception:
                     pass
+        for c_close in clients_to_close:
+            close_fn = getattr(c_close, "aclose", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
 
     completed_count, failed_steps = _completed_and_failed()
     target_failed = [k for k in active_targets if steps_map[k]["state"] == "error"]
@@ -2489,10 +2994,31 @@ async def async_execute_full_sync(
     target_all_failed = len(target_failed) == len(active_targets)
 
     synced_at = utc_now_iso()
+    is_auth_only_failure = bool(
+        reauth_required_box[0]
+        and not throttled_exc_box
+        and error_types_seen
+        and all(e == "session_expired" for e in error_types_seen)
+    )
+    should_mark_failed = bool(failed_steps) and not is_auth_only_failure
     try:
         if throttled_exc_box and target_all_failed:
             await asyncio.to_thread(
-                db.set_sync_attempt_status, norm_roll, "portal_throttled", str(throttled_exc_box[0])
+                db.set_sync_attempt_status,
+                norm_roll,
+                "portal_throttled",
+                str(throttled_exc_box[0]),
+                mark_failed=True,
+            )
+            student = await asyncio.to_thread(db.get_student, norm_roll) or {}
+            synced_at = student.get("last_synced_at") or synced_at
+        elif password_changed_box[0] and target_all_failed:
+            await asyncio.to_thread(
+                db.set_sync_attempt_status,
+                norm_roll,
+                "session_expired",
+                "Your PSG Tech portal password appears to have changed. Enter your new password to sync.",
+                mark_failed=False,
             )
             student = await asyncio.to_thread(db.get_student, norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
@@ -2502,6 +3028,7 @@ async def async_execute_full_sync(
                 norm_roll,
                 "session_expired",
                 "Your portal session expired. Sign in again to refresh live data.",
+                mark_failed=False,
             )
             student = await asyncio.to_thread(db.get_student, norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
@@ -2511,6 +3038,7 @@ async def async_execute_full_sync(
                 norm_roll,
                 "portal_unavailable",
                 "The college portal could not be reached. Showing cached data.",
+                mark_failed=True,
             )
             student = await asyncio.to_thread(db.get_student, norm_roll) or {}
             synced_at = student.get("last_synced_at") or synced_at
@@ -2526,6 +3054,10 @@ async def async_execute_full_sync(
                 norm_roll,
                 sync_status=sync_status,
                 sync_error=sync_err,
+                mark_successful=(not failed_steps),
+                mark_manual_success=(not failed_steps and trigger == "manual"),
+                mark_failed=should_mark_failed,
+                clear_failed=(not failed_steps),
             )
     except Exception:
         pass
@@ -2537,6 +3069,12 @@ async def async_execute_full_sync(
         err_code = "portal_throttled"
         err_msg = str(throttled_exc_box[0])
         retry_after = throttled_exc_box[0].retry_after
+    elif password_changed_box[0]:
+        err_code = "password_changed"
+        err_msg = (
+            "Your PSG Tech portal password appears to have changed. "
+            "Enter your new password to sync — CampusOS did not retry the old password."
+        )
     elif reauth_required_box[0]:
         err_code = "reauth_required"
         err_msg = "Your portal session expired. Sign in again to refresh failed items."
@@ -2567,23 +3105,37 @@ async def async_execute_full_sync(
         total=total_steps,
         elapsed_ms=(time.monotonic() - run_t0) * 1000.0,
         error_types=error_types_seen,
-        relogin_used=bool(relogin_state["succeeded"]),
+        relogin_used=any(bool(st["succeeded"]) for st in relogin_state.values()),
+    )
+
+    try:
+        student_after = await asyncio.to_thread(db.get_student, norm_roll) or {}
+    except Exception:
+        student_after = {}
+    policy = compute_student_sync_policy(
+        student_after,
+        manual_cooldown_seconds=manual_cooldown_seconds,
+        failed_retry_cooldown_seconds=failed_retry_cooldown_seconds,
+        stale_threshold_hours=stale_threshold_hours,
     )
 
     summary: dict[str, Any] = {
         "runId": run_id,
         "mode": mode,
+        "trigger": trigger,
         "syncOutcome": overall_outcome,
         "lastSyncedAt": synced_at,
         "completedCount": completed_count,
         "totalCount": total_steps,
         "failedSteps": failed_steps,
         "reauthRequired": reauth_required_box[0],
+        "passwordChangedRequired": password_changed_box[0],
         "errorCode": err_code,
         "errorMessage": err_msg,
         "retryAfter": retry_after,
         "prunedSimulationsCount": pruned_count_box[0],
         "datasets": [steps_map[k] for k in ALL_STEP_KEYS],
+        **policy,
     }
     emit("sync_complete", summary)
     return summary
@@ -2596,6 +3148,7 @@ async def async_retry_single_step(
     step_key: str,
     *,
     relogin_fn: Callable[[], Awaitable[AsyncPortalSessions | PortalSessions]] | None = None,
+    on_invalid_credentials: Callable[[], None] | None = None,
     on_sessions_rotated: Callable[[AsyncPortalSessions | PortalSessions], Any] | None = None,
 ) -> dict[str, Any]:
     """Async retry of a single dataset step with validation, atomic save, optional single consented re-login, and logging."""
@@ -2648,8 +3201,18 @@ async def async_retry_single_step(
 
     try:
         res, photo = await _run_fetch(active_sessions)
-    except PortalSessionExpiredError:
+    except PortalSessionExpiredError as exc:
         if relogin_fn is None:
+            if step_key == "attendance":
+                try:
+                    await asyncio.to_thread(
+                        save_attendance_safely,
+                        db,
+                        norm_roll,
+                        {"status": "error", "data": None, "message": str(exc), "errorType": "session_expired"},
+                    )
+                except Exception:
+                    pass
             log_sync_step(
                 step=step_key,
                 http_status=401,
@@ -2660,7 +3223,15 @@ async def async_retry_single_step(
                 relogin=False,
             )
             raise
-        fresh = await relogin_fn()
+        try:
+            fresh = await relogin_fn()
+        except InvalidCredentialsError:
+            if on_invalid_credentials:
+                try:
+                    on_invalid_credentials()
+                except Exception:
+                    pass
+            raise
         if not isinstance(fresh, AsyncPortalSessions):
             raise
         relogin_used = True
@@ -2709,6 +3280,13 @@ async def async_retry_single_step(
                 relogin=relogin_used,
                 preserved_cached=bool(saved_att.get("preservedCached")),
             )
+            await asyncio.to_thread(
+                db.set_sync_attempt_status,
+                norm_roll,
+                "partial",
+                res.get("message") or "Attendance sync failed.",
+                mark_failed=True,
+            )
             student = await asyncio.to_thread(db.get_student, norm_roll) or {}
             last_synced = saved_att.get("lastSyncedAt") or student.get("last_synced_at") or utc_now_iso()
             return {
@@ -2721,7 +3299,13 @@ async def async_retry_single_step(
                 "lastSyncedAt": last_synced,
                 "preservedCached": bool(saved_att.get("preservedCached")),
             }
-        last_synced = await asyncio.to_thread(db.set_last_synced, norm_roll)
+        last_synced = await asyncio.to_thread(
+            db.set_last_synced,
+            norm_roll,
+            mark_successful=False,
+            mark_manual_success=False,
+            clear_failed=False,
+        )
         log_sync_step(
             step=step_key,
             http_status=int(res.get("httpStatus") or 200),
@@ -2762,8 +3346,21 @@ async def async_retry_single_step(
         preserved_cached=bool(saved.get("preservedCached")),
     )
     if saved.get("status") != "error":
-        last_synced = await asyncio.to_thread(db.set_last_synced, norm_roll)
+        last_synced = await asyncio.to_thread(
+            db.set_last_synced,
+            norm_roll,
+            mark_successful=False,
+            mark_manual_success=False,
+            clear_failed=False,
+        )
     else:
+        await asyncio.to_thread(
+            db.set_sync_attempt_status,
+            norm_roll,
+            "partial",
+            saved.get("message") or f"{STEP_LABEL_MAP[step_key]} sync failed.",
+            mark_failed=True,
+        )
         student = await asyncio.to_thread(db.get_student, norm_roll) or {}
         last_synced = saved.get("lastSyncedAt") or student.get("last_synced_at") or utc_now_iso()
     return {
@@ -2779,4 +3376,5 @@ async def async_retry_single_step(
         "message": saved.get("message"),
         "lastSyncedAt": saved.get("lastSyncedAt") or last_synced,
         "preservedCached": bool(saved.get("preservedCached")),
+        "refreshedInRun": bool(saved["status"] == "ready" and not saved.get("preservedCached")),
     }

@@ -40,6 +40,7 @@ export interface AuthSession {
   hasPhoto: boolean;
   photoUrl: string | null;
   lastSyncedAt: string | null;
+  lastSuccessfulSyncAt?: string | null;
   lastSyncStatus?: "ok" | "partial" | "portal_unavailable" | "portal_throttled" | "session_expired" | null;
   lastSyncError?: string | null;
   lastSyncAttemptedAt?: string | null;
@@ -50,6 +51,15 @@ export interface AuthSession {
   rememberMe: boolean;
   hasStoredCredential: boolean;
   hasLivePortalSession: boolean;
+  loginSyncPending?: boolean;
+  passwordChangedRequired?: boolean;
+  manualSyncCooldownSeconds?: number;
+  manualSyncCooldownUntil?: string | null;
+  failedRetryCooldownSeconds?: number;
+  failedRetryCooldownUntil?: string | null;
+  staleSyncThresholdHours?: number;
+  staleAfterAt?: string | null;
+  isDataStale?: boolean;
   privacyConsentVersion?: string | null;
   privacyConsentedAt?: string | null;
   currentPrivacyPolicyVersion?: string | null;
@@ -60,9 +70,29 @@ export interface AuthSession {
 export interface LoginPayload {
   rollNumber: string;
   password: string;
-  rememberMe: boolean;
+  rememberMe?: boolean;
   storeCredentialForResync: boolean;
   acceptedPrivacyVersion?: string;
+}
+
+export interface AutoSyncResponse {
+  started: boolean;
+  alreadyRunning?: boolean;
+  runId?: string | null;
+  mode?: string;
+  reason?: string;
+  reauthRequired?: boolean;
+  passwordChangedRequired?: boolean;
+  retryAfter?: number;
+  message?: string;
+  lastSuccessfulSyncAt?: string | null;
+  manualSyncCooldownSeconds?: number;
+  manualSyncCooldownUntil?: string | null;
+  failedRetryCooldownSeconds?: number;
+  failedRetryCooldownUntil?: string | null;
+  staleSyncThresholdHours?: number;
+  staleAfterAt?: string | null;
+  isDataStale?: boolean;
 }
 
 export interface PublicConfig {
@@ -84,6 +114,7 @@ export interface SyncStepInfo {
   errorType?: string | null;
   lastSyncedAt?: string | null;
   preservedCached?: boolean;
+  refreshedInRun?: boolean;
   elapsedMs?: number;
   rowsParsed?: number;
   departmentCode?: string | null;
@@ -121,15 +152,25 @@ export interface SyncContentResponse {
 export interface SyncCompletePayload {
   runId?: string | null;
   mode?: string;
+  trigger?: string;
   syncOutcome: SyncOutcome;
   lastSyncedAt: string | null;
+  lastSuccessfulSyncAt?: string | null;
   completedCount: number;
   totalCount: number;
   failedSteps: string[];
   reauthRequired?: boolean;
+  passwordChangedRequired?: boolean;
   errorCode?: string | null;
   errorMessage?: string | null;
   retryAfter?: number | null;
+  manualSyncCooldownSeconds?: number;
+  manualSyncCooldownUntil?: string | null;
+  failedRetryCooldownSeconds?: number;
+  failedRetryCooldownUntil?: string | null;
+  staleSyncThresholdHours?: number;
+  staleAfterAt?: string | null;
+  isDataStale?: boolean;
   prunedSimulationsCount: number;
   datasets?: SyncStepInfo[];
   replayed?: boolean;
@@ -143,10 +184,19 @@ export interface SyncStatusResponse {
   startedAt: string | null;
   finishedAt: string | null;
   lastSyncedAt: string | null;
+  lastSuccessfulSyncAt?: string | null;
   lastSyncStatus: string | null;
   errorCode: string | null;
   errorMessage: string | null;
   reauthRequired: boolean;
+  passwordChangedRequired?: boolean;
+  manualSyncCooldownSeconds?: number;
+  manualSyncCooldownUntil?: string | null;
+  failedRetryCooldownSeconds?: number;
+  failedRetryCooldownUntil?: string | null;
+  staleSyncThresholdHours?: number;
+  staleAfterAt?: string | null;
+  isDataStale?: boolean;
   portalThrottledForSeconds: number;
   portalThrottleReason: string | null;
   completedCount: number;
@@ -485,7 +535,21 @@ export interface ExamEntry {
   startTime: string; // HH:mm
   endTime: string; // HH:mm
   displayTime: string;
+  forenoonTiming?: string | null;
+  afternoonTiming?: string | null;
   portalStatus?: string | null;
+}
+
+export interface ExamsServicePayload extends ServicePayload<ExamEntry[]> {
+  semesterStatus?: DataStatus;
+  semesterMessage?: string | null;
+  caStatus?: DataStatus;
+  caMessage?: string | null;
+}
+
+export interface SeatingServicePayload extends ServicePayload<ExamSeatingEntry[]> {
+  refreshFailed?: boolean;
+  refreshMessage?: string | null;
 }
 
 export interface ExamWithStatus extends ExamEntry {

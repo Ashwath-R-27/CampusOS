@@ -30,6 +30,8 @@ def _make_app() -> CsrfTestClient:
         cookie_secure=False,  # TestClient runs over plain HTTP
         login_roll_max_failures=3,
         login_rate_limit_window_seconds=60,
+        manual_sync_cooldown_seconds=0,
+        failed_retry_cooldown_seconds=0,
     )
     db = make_clean_pg_db()
     app = create_app(settings_override=settings, db_override=db)

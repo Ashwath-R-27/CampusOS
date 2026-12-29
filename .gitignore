@@ -1,7 +1,7 @@
 # =============================================================================
 # CampusOS / ecampus .gitignore
-# Monorepo: Next.js (frontend/), FastAPI + Alembic + PostgreSQL (backend/),
-# deployment templates (deploy/ubuntu/), and backup scripts (scripts/).
+# Monorepo: Next.js on Vercel (frontend/), FastAPI + Alembic + Neon PostgreSQL
+# on Render (backend/, render.yaml), and backup scripts (scripts/).
 # =============================================================================
 
 # -----------------------------------------------------------------------------

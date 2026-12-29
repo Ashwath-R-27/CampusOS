@@ -19,6 +19,7 @@ import {
   Settings,
   X,
 } from "lucide-react";
+import { formatCooldownCountdown } from "~/lib/sync-status";
 import type { TabType } from "~/types";
 import { AnimatedDialog } from "@/components/ui/PopupPrimitives";
 import { useAuth } from "@/context/AuthContext";
@@ -31,6 +32,8 @@ interface NavbarProps {
   activeTab: TabType;
   setActiveTab: (tab: TabType) => void;
   onTriggerSync: () => void;
+  manualCooldownSeconds?: number;
+  backgroundSyncing?: boolean;
 }
 
 export const TAB_METADATA: Record<
@@ -50,7 +53,13 @@ export const TAB_METADATA: Record<
   settings: { shortLabel: "Settings", label: "Settings", icon: Settings, accent: "var(--ec-muted)" },
 };
 
-export default function NavBar({ activeTab, setActiveTab, onTriggerSync }: NavbarProps) {
+export default function NavBar({
+  activeTab,
+  setActiveTab,
+  onTriggerSync,
+  manualCooldownSeconds = 0,
+  backgroundSyncing = false,
+}: NavbarProps) {
   const router = useRouter();
   const { session, logout } = useAuth();
   const { prefs } = usePreferences();
@@ -157,19 +166,38 @@ export default function NavBar({ activeTab, setActiveTab, onTriggerSync }: Navba
             )}
           </div>
           <div className="flex items-center gap-2">
-            {!isDemo && (
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMore(false);
-                  onTriggerSync();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3 py-2 ec-text-12 font-semibold text-[var(--ec-text)] cursor-pointer"
-              >
-                <RefreshCcw className="h-3.5 w-3.5 text-[var(--ec-primary)]" aria-hidden="true" />
-                Sync
-              </button>
-            )}
+            {!isDemo && (() => {
+              const syncOnCooldown = manualCooldownSeconds > 0 && !backgroundSyncing;
+              const countdownText = formatCooldownCountdown(manualCooldownSeconds);
+              return (
+                <button
+                  type="button"
+                  disabled={syncOnCooldown}
+                  onClick={() => {
+                    if (syncOnCooldown) return;
+                    setShowMore(false);
+                    onTriggerSync();
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border border-[var(--ec-border)] bg-[var(--ec-surface-elevated)] px-3 py-2 ec-text-12 font-semibold transition ${
+                    syncOnCooldown
+                      ? "opacity-55 cursor-not-allowed text-[var(--ec-muted)]"
+                      : "text-[var(--ec-text)] cursor-pointer"
+                  }`}
+                >
+                  <RefreshCcw
+                    className={`h-3.5 w-3.5 text-[var(--ec-primary)] ${
+                      backgroundSyncing ? "animate-spin" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                  {backgroundSyncing
+                    ? "Syncing…"
+                    : syncOnCooldown
+                      ? `Sync (${countdownText})`
+                      : "Sync"}
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={() => setShowMore(false)}

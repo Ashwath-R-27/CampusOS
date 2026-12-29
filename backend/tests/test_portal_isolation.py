@@ -189,7 +189,7 @@ def test_async_login_detects_portal_changed_and_logs_without_pii(caplog):
 
         combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
         assert "elapsed_ms=" in combined_logs
-        assert "redirects=" in combined_logs
+        assert "redirect_path=" in combined_logs
         assert "status=200" in combined_logs
         assert "status=404" in combined_logs
         assert "ConnectError" in combined_logs

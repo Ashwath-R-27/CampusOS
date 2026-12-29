@@ -534,20 +534,33 @@ class Database:
         roll_number: str,
         sync_status: str,
         error_message: str | None = None,
+        *,
+        mark_failed: bool = False,
     ) -> str:
         now = utc_now_iso()
+        values: dict[str, Any] = {
+            "last_sync_status": sync_status,
+            "last_sync_error": error_message,
+            "last_sync_attempted_at": now,
+            "updated_at": now,
+        }
+        if mark_failed:
+            values["last_failed_sync_at"] = now
         with self.connect() as conn:
             conn.execute(
                 update(students_table)
                 .where(students_table.c.roll_number == roll_number)
-                .values(
-                    last_sync_status=sync_status,
-                    last_sync_error=error_message,
-                    last_sync_attempted_at=now,
-                    updated_at=now,
-                )
+                .values(**values)
             )
         return now
+
+    def clear_last_failed_sync(self, roll_number: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                update(students_table)
+                .where(students_table.c.roll_number == roll_number.strip().upper())
+                .values(last_failed_sync_at=None)
+            )
 
     def set_student_photo(self, roll_number: str, photo_bytes: bytes, content_type: str) -> None:
         now = utc_now_iso()
@@ -585,19 +598,34 @@ class Database:
         *,
         sync_status: str = "ok",
         sync_error: str | None = None,
+        mark_successful: bool | None = None,
+        mark_manual_success: bool = False,
+        mark_failed: bool = False,
+        clear_failed: bool | None = None,
     ) -> str:
         ts = synced_at or utc_now_iso()
+        effective_success = (sync_status == "ok") if mark_successful is None else mark_successful
+        effective_clear_failed = effective_success if clear_failed is None else clear_failed
+        values: dict[str, Any] = {
+            "last_synced_at": ts,
+            "last_sync_status": sync_status,
+            "last_sync_error": sync_error,
+            "last_sync_attempted_at": ts,
+            "updated_at": ts,
+        }
+        if effective_success:
+            values["last_successful_sync_at"] = ts
+        if mark_manual_success:
+            values["last_manual_sync_at"] = ts
+        if mark_failed:
+            values["last_failed_sync_at"] = ts
+        elif effective_clear_failed:
+            values["last_failed_sync_at"] = None
         with self.connect() as conn:
             conn.execute(
                 update(students_table)
                 .where(students_table.c.roll_number == roll_number)
-                .values(
-                    last_synced_at=ts,
-                    last_sync_status=sync_status,
-                    last_sync_error=sync_error,
-                    last_sync_attempted_at=ts,
-                    updated_at=ts,
-                )
+                .values(**values)
             )
         return ts
 
@@ -615,6 +643,9 @@ class Database:
                     students_table.c.year_of_study,
                     students_table.c.photo_bytes.is_not(None).label("has_photo"),
                     students_table.c.last_synced_at,
+                    students_table.c.last_successful_sync_at,
+                    students_table.c.last_manual_sync_at,
+                    students_table.c.last_failed_sync_at,
                     students_table.c.last_sync_status,
                     students_table.c.last_sync_error,
                     students_table.c.last_sync_attempted_at,
@@ -633,10 +664,13 @@ class Database:
         token_hash: str,
         roll_number: str,
         ttl_seconds: int,
-        remember_me: bool,
+        remember_me: bool = True,
         encrypted_password: str | None = None,
+        *,
+        login_sync_pending: bool = False,
     ) -> str:
         now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
         expires_at = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
         with self.connect() as conn:
             conn.execute(
@@ -645,7 +679,10 @@ class Database:
                     roll_number=roll_number,
                     remember_me=1 if remember_me else 0,
                     encrypted_password=encrypted_password,
-                    created_at=now_dt.isoformat(),
+                    login_sync_pending=1 if login_sync_pending else 0,
+                    password_invalidated=0,
+                    last_seen_at=now_iso,
+                    created_at=now_iso,
                     expires_at=expires_at,
                 )
             )
@@ -666,15 +703,113 @@ class Database:
                 return None
             return dict(row)
 
-    def delete_session(self, token_hash: str) -> None:
-        with self.connect() as conn:
-            conn.execute(delete(sessions_table).where(sessions_table.c.token_hash == token_hash))
-
-    def delete_all_sessions_for_student(self, roll_number: str) -> None:
+    def touch_session(self, token_hash: str, ttl_seconds: int) -> str:
+        """Extends a rolling student session's expiry and last_seen_at in PostgreSQL."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        expires_at = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
         with self.connect() as conn:
             conn.execute(
-                delete(sessions_table).where(sessions_table.c.roll_number == roll_number)
+                update(sessions_table)
+                .where(sessions_table.c.token_hash == token_hash)
+                .values(last_seen_at=now_iso, expires_at=expires_at)
             )
+        return expires_at
+
+    def consume_session_login_sync_pending(self, token_hash: str) -> bool:
+        """Atomically consumes the one-time post-login full-sync flag on a session."""
+        with self.connect() as conn:
+            res = conn.execute(
+                update(sessions_table)
+                .where(
+                    and_(
+                        sessions_table.c.token_hash == token_hash,
+                        sessions_table.c.login_sync_pending == 1,
+                    )
+                )
+                .values(login_sync_pending=0)
+                .returning(sessions_table.c.token_hash)
+            )
+            return res.first() is not None
+
+    def invalidate_stored_password_for_roll(
+        self,
+        roll_number: str,
+        *,
+        token_hash: str | None = None,
+    ) -> int:
+        """
+        Immediately clears stored encrypted portal passwords and marks `password_invalidated=1`
+        when the student's PSG Tech portal password has changed (never retries old password,
+        never logs the student out of CampusOS).
+        """
+        norm_roll = roll_number.strip().upper()
+        cond = and_(
+            sessions_table.c.roll_number == norm_roll,
+            sessions_table.c.encrypted_password.is_not(None),
+        )
+        if token_hash:
+            cond = or_(cond, sessions_table.c.token_hash == token_hash)
+        with self.connect() as conn:
+            res = conn.execute(
+                update(sessions_table)
+                .where(cond)
+                .values(encrypted_password=None, password_invalidated=1)
+            )
+            return int(res.rowcount or 0)
+
+    def update_session_stored_password(
+        self,
+        token_hash: str,
+        encrypted_password: str | None,
+    ) -> None:
+        """Updates/clears stored encrypted password on a session and clears password_invalidated."""
+        with self.connect() as conn:
+            conn.execute(
+                update(sessions_table)
+                .where(sessions_table.c.token_hash == token_hash)
+                .values(encrypted_password=encrypted_password, password_invalidated=0)
+            )
+
+    def clear_session_password_invalidated(self, token_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                update(sessions_table)
+                .where(sessions_table.c.token_hash == token_hash)
+                .values(password_invalidated=0)
+            )
+
+    def delete_session(self, token_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                delete(portal_sessions_table).where(
+                    portal_sessions_table.c.token_hash == token_hash
+                )
+            )
+            conn.execute(delete(sessions_table).where(sessions_table.c.token_hash == token_hash))
+
+    def delete_all_sessions_for_student(self, roll_number: str) -> int:
+        """Atomically deletes ALL sessions (including stored passwords) and portal cookie jars for a student."""
+        norm_roll = roll_number.strip().upper()
+        with self.connect() as conn:
+            token_hashes = list(
+                conn.execute(
+                    select(sessions_table.c.token_hash).where(
+                        sessions_table.c.roll_number == norm_roll
+                    )
+                ).scalars().all()
+            )
+            portal_cond = portal_sessions_table.c.roll_number == norm_roll
+            if token_hashes:
+                portal_cond = or_(
+                    portal_cond,
+                    portal_sessions_table.c.token_hash.in_(token_hashes),
+                )
+            conn.execute(delete(portal_sessions_table).where(portal_cond))
+            res = conn.execute(
+                delete(sessions_table).where(sessions_table.c.roll_number == norm_roll)
+            )
+            return int(res.rowcount or 0)
 
     def list_session_hashes_for_student(self, roll_number: str) -> list[str]:
         with self.connect() as conn:
@@ -1710,9 +1845,31 @@ class Database:
 
     # --- Events ---
 
+    @staticmethod
+    def _event_meta_columns():
+        return (
+            events_table.c.id,
+            events_table.c.title,
+            events_table.c.description,
+            events_table.c.event_date,
+            events_table.c.event_time,
+            events_table.c.venue,
+            events_table.c.registration_url,
+            events_table.c.poster_filename,
+            events_table.c.poster_content_type,
+            events_table.c.poster_bytes.is_not(None).label("has_poster_bytes"),
+            events_table.c.audience_open_to_all,
+            events_table.c.audience_departments_json,
+            events_table.c.audience_years_json,
+            events_table.c.created_by,
+            events_table.c.updated_by,
+            events_table.c.created_at,
+            events_table.c.updated_at,
+        )
+
     def _serialize_event(self, row: Any, *, for_admin: bool = False) -> dict[str, Any]:
         ev_id = row["id"]
-        has_poster = bool(row["poster_filename"])
+        has_poster = bool(row["has_poster_bytes"]) if "has_poster_bytes" in row else bool(row.get("poster_bytes"))
         poster_url = (
             f"/api/admin/events/{ev_id}/poster"
             if (has_poster and for_admin)
@@ -1770,8 +1927,9 @@ class Database:
         event_time: str,
         venue: str | None,
         registration_url: str | None,
-        poster_filename: str | None,
-        poster_content_type: str | None,
+        poster_filename: str | None = None,
+        poster_content_type: str | None = None,
+        poster_bytes: bytes | None = None,
         open_to_all: bool,
         departments: list[str],
         years: list[int],
@@ -1789,7 +1947,8 @@ class Database:
                     venue=venue,
                     registration_url=registration_url,
                     poster_filename=poster_filename,
-                    poster_content_type=poster_content_type,
+                    poster_bytes=poster_bytes,
+                    poster_content_type=poster_content_type if poster_bytes else None,
                     audience_open_to_all=1 if open_to_all else 0,
                     audience_departments_json=json.dumps([] if open_to_all else departments),
                     audience_years_json=json.dumps([] if open_to_all else years),
@@ -1798,7 +1957,7 @@ class Database:
                     created_at=now,
                     updated_at=now,
                 )
-                .returning(events_table)
+                .returning(*self._event_meta_columns())
             )
             row = res.mappings().first()
             return self._serialize_event(row, for_admin=True)
@@ -1813,67 +1972,74 @@ class Database:
         event_time: str,
         venue: str | None,
         registration_url: str | None,
-        poster_filename: str | None,
-        poster_content_type: str | None,
+        poster_filename: str | None = None,
+        poster_content_type: str | None = None,
+        poster_bytes: bytes | None = None,
+        replace_poster: bool = False,
+        remove_poster: bool = False,
         open_to_all: bool,
         departments: list[str],
         years: list[int],
         actor_id: int | None,
     ) -> dict[str, Any] | None:
         now = utc_now_iso()
+        values: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "event_date": event_date,
+            "event_time": event_time,
+            "venue": venue,
+            "registration_url": registration_url,
+            "audience_open_to_all": 1 if open_to_all else 0,
+            "audience_departments_json": json.dumps([] if open_to_all else departments),
+            "audience_years_json": json.dumps([] if open_to_all else years),
+            "updated_by": actor_id,
+            "updated_at": now,
+        }
+        if replace_poster:
+            values["poster_filename"] = poster_filename
+            values["poster_bytes"] = poster_bytes
+            values["poster_content_type"] = poster_content_type
+        elif remove_poster:
+            values["poster_filename"] = None
+            values["poster_bytes"] = None
+            values["poster_content_type"] = None
         with self.connect() as conn:
             res = conn.execute(
                 update(events_table)
                 .where(events_table.c.id == event_id)
-                .values(
-                    title=title,
-                    description=description,
-                    event_date=event_date,
-                    event_time=event_time,
-                    venue=venue,
-                    registration_url=registration_url,
-                    poster_filename=poster_filename,
-                    poster_content_type=poster_content_type,
-                    audience_open_to_all=1 if open_to_all else 0,
-                    audience_departments_json=json.dumps([] if open_to_all else departments),
-                    audience_years_json=json.dumps([] if open_to_all else years),
-                    updated_by=actor_id,
-                    updated_at=now,
-                )
+                .values(**values)
             )
             if (res.rowcount or 0) == 0:
                 return None
             row = conn.execute(
-                select(events_table).where(events_table.c.id == event_id)
+                select(*self._event_meta_columns()).where(events_table.c.id == event_id)
             ).mappings().first()
             return self._serialize_event(row, for_admin=True) if row else None
 
     def get_event(self, event_id: int, *, for_admin: bool = False) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
-                select(events_table).where(events_table.c.id == event_id)
+                select(*self._event_meta_columns()).where(events_table.c.id == event_id)
             ).mappings().first()
             return self._serialize_event(row, for_admin=for_admin) if row else None
 
-    def get_event_poster_meta(
-        self, event_id: int
-    ) -> tuple[dict[str, Any], str | None, str | None] | None:
+    def get_event_poster_bytes(self, event_id: int) -> tuple[bytes, str] | None:
+        """Returns sanitized `(poster_bytes, content_type)` directly from PostgreSQL."""
         with self.connect() as conn:
             row = conn.execute(
-                select(events_table).where(events_table.c.id == event_id)
+                select(events_table.c.poster_bytes, events_table.c.poster_content_type).where(
+                    events_table.c.id == event_id
+                )
             ).mappings().first()
-            if not row:
+            if not row or not row["poster_bytes"]:
                 return None
-            return (
-                self._serialize_event(row, for_admin=False),
-                row["poster_filename"],
-                row["poster_content_type"],
-            )
+            return bytes(row["poster_bytes"]), row["poster_content_type"] or "image/jpeg"
 
     def list_all_events(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                select(events_table).order_by(
+                select(*self._event_meta_columns()).order_by(
                     events_table.c.event_date.asc(),
                     events_table.c.event_time.asc(),
                     desc(events_table.c.id),
@@ -1884,7 +2050,7 @@ class Database:
     def delete_event(self, event_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
-                select(events_table).where(events_table.c.id == event_id)
+                select(*self._event_meta_columns()).where(events_table.c.id == event_id)
             ).mappings().first()
             if not row:
                 return None
@@ -1904,7 +2070,7 @@ class Database:
         dept_code, year_of_study = self._student_audience_context(roll_number)
         with self.connect() as conn:
             rows = conn.execute(
-                select(events_table).order_by(
+                select(*self._event_meta_columns()).order_by(
                     events_table.c.event_date.asc(),
                     events_table.c.event_time.asc(),
                     desc(events_table.c.id),

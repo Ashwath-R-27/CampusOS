@@ -33,6 +33,7 @@ import {
   getNow,
 } from "~/lib/date";
 import { getOverviewUpcomingExams } from "~/lib/exams";
+import { formatAttendanceUpToLabel } from "~/lib/sync-status";
 import { getUpcomingClasses } from "~/lib/timetable";
 import {
   getAcademicSchedule,
@@ -262,32 +263,36 @@ export default function OverviewView({ onNavigate }: OverviewProps) {
                 <CalendarCheck2 className="h-5 w-5 text-[var(--ec-primary)]" aria-hidden="true" />
                 Attendance by Subject
               </h2>
-              {hasAttendanceCourses && attendanceReq.data?.lastSyncedDate && (
+              {hasAttendanceCourses &&
+                (attendanceReq.data?.lastSyncedDate || attendanceReq.data?.portalUpdating) && (
                   <div className="flex flex-wrap items-center gap-2 mt-0.5">
-                  <p className="ec-text-12 font-mono text-[var(--ec-muted)]">
-                    Up to {formatPortalDateDDMMYYYY(attendanceReq.data.lastSyncedDate)}
-                    {bunkCalc && (
-                      <>
-                        {" · "}Last working day:{" "}
-                        {bunkCalc.lastWorkingDay
-                          ? formatPortalDateDDMMYYYY(bunkCalc.lastWorkingDay)
-                          : "Yet to be Published"}
-                      </>
+                    {attendanceReq.data?.lastSyncedDate && (
+                      <p className="ec-text-12 font-mono text-[var(--ec-muted)]">
+                        {formatAttendanceUpToLabel(attendanceReq.data.lastSyncedDate)}
+                        {bunkCalc && (
+                          <>
+                            {" · "}Last working day:{" "}
+                            {bunkCalc.lastWorkingDay
+                              ? formatPortalDateDDMMYYYY(bunkCalc.lastWorkingDay)
+                              : "Yet to be Published"}
+                          </>
+                        )}
+                      </p>
                     )}
-                  </p>
-                  {attendanceReq.data.portalUpdating && (
-                    <span
-                      className="rounded-full border px-2 py-0.5 text-[11px] font-semibold text-[var(--ec-exemption)]"
-                      style={{
-                        borderColor: "color-mix(in srgb, var(--ec-exemption) 45%, transparent)",
-                        backgroundColor: "color-mix(in srgb, var(--ec-exemption) 12%, transparent)",
-                      }}
-                    >
-                      Portal updating
-                    </span>
-                  )}
-                </div>
-              )}
+                    {attendanceReq.data?.portalUpdating && (
+                      <span
+                        data-testid="overview-attendance-stale-badge"
+                        className="rounded-full border px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ec-exemption)]"
+                        style={{
+                          borderColor: "color-mix(in srgb, var(--ec-exemption) 45%, transparent)",
+                          backgroundColor: "color-mix(in srgb, var(--ec-exemption) 12%, transparent)",
+                        }}
+                      >
+                        {formatAttendanceUpToLabel(attendanceReq.data.lastSyncedDate)} · Saved data
+                      </span>
+                    )}
+                  </div>
+                )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {hasAttendanceCourses && (
